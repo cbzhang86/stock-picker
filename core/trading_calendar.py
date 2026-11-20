@@ -51,6 +51,49 @@ def beijing_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
 
 
+def cached_trading_days_readonly(start, end):
+    """Return cached days only, without refreshing or writing the calendar file."""
+    try:
+        sd, ed = _to_date(start), _to_date(end)
+        if sd > ed:
+            return None
+        with open(_CACHE_PATH, encoding='utf-8') as fh:
+            data = json.load(fh)
+        updated = _to_date(data['updated'])
+        age = (beijing_now().date() - updated).days
+        years = data['years']
+        if age < 0 or age > _CALENDAR_TTL_DAYS or any(not years.get(str(y)) for y in range(sd.year, ed.year + 1)):
+            return None
+        dates = set()
+        for year in range(sd.year, ed.year + 1):
+            year_days = []
+            for value in years[str(year)]:
+                day = _to_date(value)
+                if day.year != year:
+                    return None
+                year_days.append(day)
+                if sd <= day <= ed:
+                    dates.add(day)
+            # A partial-year cache cannot establish that a missing day is a holiday.
+            if min(year_days).month != 1 or min(year_days).day > 15 or max(year_days).month != 12 or max(year_days).day < 15:
+                return None
+        return sorted(dates)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def is_trading_day_readonly(day=None):
+    day = _to_date(day)
+    days = cached_trading_days_readonly(day, day)
+    return None if days is None else day in days
+
+
+def last_trading_day_readonly(day=None):
+    day = _to_date(day)
+    days = cached_trading_days_readonly(day - timedelta(days=30), day)
+    return days[-1] if days else None
+
+
 def _ensure_loaded(force_refresh: bool = False) -> bool:
     """加载日历到内存。返回 True=内存中有可用日历数据。"""
     with _LOCK:

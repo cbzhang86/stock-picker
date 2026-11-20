@@ -37,7 +37,7 @@ def generate_backtest_report(result: BacktestResult) -> str:
     else:
         lines.append("## ℹ️ 回测说明")
         lines.append("")
-        lines.append("- **数据来源**：基于 K 线缓存中股票的历史日 K 线构建每日行情快照，**无前视偏差**")
+        lines.append("- **数据限制**：历史快照使用完整日 K 线和当前股票列表；不能代表 14:50 可得信息，且存在历史股票池偏差。")
         lines.append("- **资金流 / 龙虎榜 / 北向因子** 在回测期间没有真实历史数据，这些因子恒定为中性分")
         # 2026-09-18 修正：hot_theme 自 658 天热点回填后有真实历史数据（消融可证其驱动选股），
         # 旧文案"题材恒定中性分"已失实
@@ -48,7 +48,7 @@ def generate_backtest_report(result: BacktestResult) -> str:
         lines.append("- **仓位模拟**：T+1 开盘买入（open_t1），按策略卖出规则持仓（止盈/止损/T+3 时间止损），"
                      "逐日 mark-to-market 含空仓日，PortfolioOptimizer 分配比例执行")
         lines.append("- **成本口径**：分层滑点（按单笔委托金额分档，最低档万十）+ 佣金万三 + 印花税 0.05%（仅卖出）+ 过户费 0.001%（双向）")
-        lines.append("- 回测指标中的 **胜率** 和 **平均收益** 为逐笔独立统计；**总收益/夏普/回撤** 基于仓位模拟计算")
+        lines.append("- **胜率和平均 T+1 收益**采用次日开盘买入、同日收盘卖出的代理口径，不符合普通 A 股 T+1，不代表可执行交易；总收益/夏普/回撤来自另一套组合模拟，不能混同。")
         lines.append("")
 
     if result.total_trades == 0:
@@ -153,17 +153,9 @@ def generate_backtest_report(result: BacktestResult) -> str:
     lines.append("---")
     lines.append("## 💡 建议优化方向")
     lines.append("")
-    if result.win_rate < 40:
-        lines.append("- ⚠️ 胜率偏低，建议放宽买入条件或调整因子权重")
-    elif result.win_rate < 55:
-        lines.append("- 胜率中等，可通过权重优化提升")
-    else:
-        lines.append("- ✅ 胜率良好，可继续积累数据完善模型")
+    lines.append("- 以上逐笔胜率是不可执行的历史代理口径，不能据此调整权重或判断策略有效性。")
 
-    if result.max_drawdown < -15:
-        lines.append("- ⚠️ 回撤过大，建议增加止损条件或风险过滤")
-    if result.sharpe_ratio < 0.5:
-        lines.append("- 夏普比率偏低，建议优化风险调整后收益")
+    lines.append("- 组合指标来自另一套模拟；应先用尾盘入场和统一成交账本验证，再评估风险与收益。")
 
     return "\n".join(lines)
 
@@ -217,6 +209,11 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         lines.append("今日尾盘策略跳过")
         lines.append("原因：当前没有评分合格的标的")
         return "\n".join(lines)
+
+    if mode == 'short' and recommendations[0].get('quote_cutoff'):
+        lines.append(f"行情截止（北京时间）：{recommendations[0]['quote_cutoff']}")
+        lines.append(f"股票池范围：{recommendations[0].get('universe_description', '未记录')}")
+        lines.append("")
 
     # 门槛过滤零推荐：策略返回的是"元信息条目"（无 code，携带最高分标的），
     # 单独在此渲染，避免落入下方按 code 的逐条渲染产生 N/A 行（2026-09-14）
@@ -344,7 +341,8 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
 
     lines.append(f"  {'─' * 45}")
     lines.append(f"  共推荐 {len(recommendations)} 只标的")
-    lines.append("  📌 短线：T+1开盘+2%止盈 / -2%止损 / T+3时间止损")
+    if mode == 'short':
+        lines.append("  📌 短线：目标下一交易日按纪律卖出；停牌或无法成交时记录未成交并继续管理持仓。")
     if mode == 'long':
         lines.append("  📌 长线：3-6个月持股周期，按月跟踪北向+季报")
 

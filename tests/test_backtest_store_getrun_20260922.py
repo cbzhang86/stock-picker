@@ -128,14 +128,24 @@ class TestBriefingLongRecsWiring(unittest.TestCase):
     """P1-12 修复的接线完整性：eod 长线模式必须把 run_long_term 结果透传给简报。"""
 
     def test_eod_passes_long_recs(self):
-        src = io.open(os.path.join(ROOT, 'scripts', 'eod_stock_picker.py'),
-                      encoding='utf-8').read()
-        self.assertRegex(
-            src,
-            r"long_recs\s*=\s*\(?recommendations\s+if\s+args\.mode\s*==\s*'long'",
-            'eod_stock_picker 调用 generate_market_briefing 时应透传 '
-            'long_recs=recommendations if args.mode=="long"，否则简报会内联重跑长线'
-            '（P1-12 修复只完成一半）')
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from scripts import eod_stock_picker as eod
+        from reports.daily_report import DailyReportGenerator
+
+        recommendations = [{'code': '600000', 'price': 10}]
+        with tempfile.TemporaryDirectory() as output_dir, \
+             patch.object(sys, 'argv', ['eod_stock_picker.py', '--mode', 'long']), \
+             patch.object(eod, 'load_config', return_value={}), \
+             patch.object(eod, 'run_long_term', return_value=recommendations) as long_run, \
+             patch.object(eod, 'generate_market_briefing', return_value='长线简报') as briefing, \
+             patch.object(eod, 'DailyReportGenerator', return_value=DailyReportGenerator(output_dir)), \
+             patch.object(eod, 'DataEngine', side_effect=RuntimeError('offline fixture')), \
+             patch('core.drift_monitor.DriftMonitor', side_effect=RuntimeError('offline fixture')), \
+             redirect_stdout(io.StringIO()):
+            eod.main()
+        long_run.assert_called_once()
+        briefing.assert_called_once_with(recommendations, mode='long', source_status=None, long_recs=recommendations)
 
 
 if __name__ == '__main__':

@@ -22,7 +22,7 @@
 
 输入格式（--input）
 ------------------
-CSV：每列一个试验，每行一个日收益（小数或百分号均可，单位内部自适应）。
+CSV：每列一个试验，每行一个日收益；所有列必须使用相同单位。
 第一列为日期（可选）。
     date,trial_A,trial_B,trial_C
     2026-06-30,0.012,-0.003,0.005
@@ -141,19 +141,27 @@ def deflated_sharpe_ratio(daily_returns: np.ndarray,
 
     返回 {dsr, benchmark_sr, n_trials, psr_inputs}
     """
-    srs = np.asarray([s for s in all_trial_sharpes if s is not None and not np.isnan(s)])
+    srs = np.asarray([s for s in all_trial_sharpes if s is not None and np.isfinite(s)], dtype=float)
     n_trials = len(srs)
-    sr = annualized_sharpe(daily_returns)
+    returns = np.asarray(daily_returns, dtype=float)
+    input_count = len(returns)
+    returns = returns[np.isfinite(returns)]
+    sr = annualized_sharpe(returns)
     if n_trials < 2:
         return {'dsr': None, 'benchmark_sr': 0.0, 'n_trials': n_trials,
                 'note': '试验数 < 2，DSR 无定义（无多重检验校正必要）'}
-    sr_var = float(np.var(srs / math.sqrt(252), ddof=1))  # 日频 SR 的方差
+    if len(returns) < 4 or np.std(returns, ddof=1) == 0:
+        return {'dsr': None, 'benchmark_sr': None, 'n_trials': n_trials,
+                'note': '有效收益不足或波动为零，无法估计 DSR'}
+    # psr() accepts annualized inputs and converts both sides to daily.
+    # Compute the expected maximum on the same annualized scale.
+    sr_var = float(np.var(srs, ddof=1))
     bench = expected_max_sharpe(n_trials, sr_var)
-    d = psr(sr, len(daily_returns), benchmark_sr=bench,
-            skew=skewness(daily_returns), kurt=kurtosis(daily_returns))
+    d = psr(sr, len(returns), benchmark_sr=bench,
+            skew=skewness(returns), kurt=kurtosis(returns))
     return {'dsr': round(d, 4), 'benchmark_sr': round(bench, 4),
-            'n_trials': n_trials,
-            'note': 'DSR>0.95 可视为通过多重检验校正（90% 单侧阈值的常用替代）'
+            'n_trials': n_trials, 'n_obs': len(returns), 'n_missing': input_count - len(returns),
+            'note': 'DSR≥0.95：达到所选诊断阈值；仍需完整试验记录和独立样本外验证'
             if d >= 0.95 else 'DSR≤0.95：该试验的 Sharpe 无法与多重检验噪声区分'}
 
 
@@ -209,13 +217,20 @@ def pbo_cscv(returns_matrix: np.ndarray, n_splits: int = DEFAULT_SPLITS) -> Dict
     """Probability of Backtest Overfitting（组合对称交叉验证）。
 
     参数：
-        returns_matrix: T×M 矩阵（行=时间，列=试验），NaN 视为该试验该日缺失
+        returns_matrix: T×M 完整矩阵（行=同一交易日，列=试验）；缺失不补零
         n_splits: 时间块数（偶数）
 
     返回 {pbo, n_combinations, logits_below_zero, note}
     """
     R = np.asarray(returns_matrix, dtype=float)
+    if R.ndim != 2:
+        raise ValueError('PBO 需要二维收益矩阵')
     T, M = R.shape
+    if not np.isfinite(R).all():
+        return {'pbo': None, 'n_combinations': 0,
+                'note': '收益矩阵含缺失或非有限值，不能进行同样本 PBO 比较'}
+    if isinstance(n_splits, bool) or not isinstance(n_splits, (int, np.integer)) or n_splits < 2:
+        return {'pbo': None, 'n_combinations': 0, 'note': 'n_splits 必须是大于等于 2 的偶数'}
     # 2026-09-22 修复（缺陷排查 P1-18(c)）：n_splits 必须为偶数 —— 奇数时
     # 训练/测试块数不等（如 8 块取 half=4 → 训练 4 / 测试 4 尚可，但 7 块取 3
     # → 训练 3 / 测试 4），CSCV 的对称性前提被破坏。显式拒绝并提示。
@@ -236,6 +251,7 @@ def pbo_cscv(returns_matrix: np.ndarray, n_splits: int = DEFAULT_SPLITS) -> Dict
 
     logits = []
     n_below = 0
+    n_at_median = 0
     n_combos = 0
     half = n_splits // 2
     for train_blocks in combinations(range(n_splits), half):
@@ -252,14 +268,17 @@ def pbo_cscv(returns_matrix: np.ndarray, n_splits: int = DEFAULT_SPLITS) -> Dict
         with np.errstate(invalid='ignore', divide='ignore'):
             train_perf = _perf_sharpe(train)
             test_perf = _perf_sharpe(test)
-        if not np.any(np.isfinite(train_perf)) or not np.any(np.isfinite(test_perf)):
+        if not np.isfinite(train_perf).all() or not np.isfinite(test_perf).all():
             continue
+        if np.count_nonzero(train_perf == np.max(train_perf)) != 1:
+            return {'pbo': None, 'n_combinations': n_combos,
+                    'note': '样本内存在并列最优试验，无法唯一确定赢家'}
         best = int(np.nanargmax(np.where(np.isfinite(train_perf), train_perf, -np.inf)))
         # 测试集里该试验的相对排名 → logit
         ranks = pd.Series(test_perf).rank(pct=False).values  # 1=最差
         rank_j = ranks[best]
         n_eff = np.sum(np.isfinite(test_perf))
-        if n_eff < 2:
+        if n_eff < 2 or not np.isfinite(rank_j):
             continue
         # 相对排名 ω ∈ (0,1)，1=最优；logit = ln(ω/(1-ω))
         # 2026-09-22 修复（缺陷排查 P1-18(b)）：CSCV 的标准定义是
@@ -273,9 +292,17 @@ def pbo_cscv(returns_matrix: np.ndarray, n_splits: int = DEFAULT_SPLITS) -> Dict
         n_combos += 1
         if logit < 0:
             n_below += 1
+        elif logit == 0:
+            n_at_median += 1
 
     if n_combos == 0:
         return {'pbo': None, 'n_combinations': 0, 'note': '无有效组合'}
+
+    total_combinations = math.comb(n_splits, half)
+    if n_combos != total_combinations:
+        return {'pbo': None, 'n_combinations': n_combos,
+                'skipped_combinations': total_combinations - n_combos,
+                'note': '部分切分无法比较全部试验，不能将剩余切分当作完整 PBO'}
 
     pbo = n_below / n_combos
     if pbo > 0.5:
@@ -283,36 +310,44 @@ def pbo_cscv(returns_matrix: np.ndarray, n_splits: int = DEFAULT_SPLITS) -> Dict
     elif pbo > 0.25:
         note = 'PBO 处于灰色地带：有一定过拟合风险，结合 DSR 与经济逻辑判断'
     else:
-        note = 'PBO 较低：选择流程的样本外一致性较好'
+        note = 'PBO 较低：该矩阵的切分诊断较低，不能证明独立样本外有效性'
     return {'pbo': round(pbo, 4), 'n_combinations': n_combos,
-            'logits_below_zero': n_below, 'note': note}
+            'logits_below_zero': n_below, 'logits_at_median': n_at_median, 'note': note}
 
 
 # ── IO ───────────────────────────────────────────────────────
 
 def load_trials_csv(path: str) -> pd.DataFrame:
-    """读取试验矩阵 CSV。自动识别并丢弃日期列。"""
+    """读取具唯一递增日期的试验矩阵；日历完整性仍需另行核对。"""
     df = pd.read_csv(path)
-    for col in ('date', 'trade_date', '日期'):
-        if col in df.columns:
-            df = df.drop(columns=[col])
+    date_cols = [col for col in ('date', 'trade_date', '日期') if col in df.columns]
+    if len(date_cols) != 1:
+        raise ValueError('试验矩阵需要唯一的交易日期列')
+    dates = pd.DatetimeIndex(pd.to_datetime(df[date_cols[0]], errors='coerce'))
+    if dates.tz is not None or dates.hasnans or dates.normalize().has_duplicates or not dates.is_monotonic_increasing:
+        raise ValueError('试验日期无效、重复或倒序')
+    df = df.drop(columns=date_cols)
+    if len(dates):
+        df.attrs['date_range'] = [dates[0].date().isoformat(), dates[-1].date().isoformat()]
     return df
 
 
 def run_audit(input_path: str, output_path: str = None,
-              n_splits: int = DEFAULT_SPLITS) -> Dict:
+              n_splits: int = DEFAULT_SPLITS, *, return_unit: str = None) -> Dict:
     """完整审计：原始统计 + DSR + PBO → dict（可存 JSON）"""
     df = load_trials_csv(input_path)
     if df.empty:
         raise ValueError('试验矩阵为空')
     R = df.values.astype(float)
-    # 自适应单位：中位绝对日收益 < 0.005 视为小数，否则视为百分号 → 转小数
-    med = np.nanmedian(np.abs(R))
-    if med >= 0.005:
+    if return_unit not in (None, 'decimal', 'percent'):
+        raise ValueError('收益单位必须为 decimal 或 percent')
+    if return_unit == 'percent':
         R = R / 100.0
-        unit = 'percent(已自动转为小数)'
+        unit = 'percent(已按声明转为小数)'
+    elif return_unit == 'decimal':
+        unit = 'decimal(用户声明)'
     else:
-        unit = 'decimal'
+        unit = '未声明；要求所有列同单位，不能用于净收益量级判断'
 
     names = list(df.columns)
     # 2026-09-22 修复（缺陷排查 P1-18(c)）：原实现对"有效样本 < 2 或 std=0"的
@@ -329,9 +364,9 @@ def run_audit(input_path: str, output_path: str = None,
     valid_idx = [j for j, s in enumerate(srs) if s is not None]
     if not valid_idx:
         raise ValueError('试验矩阵中没有任何列具备有效收益数据（无法计算 Sharpe）')
-    if len(valid_idx) < R.shape[1]:
-        logger.warning(f"{R.shape[1] - len(valid_idx)} 个试验列数据不足，"
-                       f"已从 DSR/PBO 统计中剔除")
+    comparable = bool(np.isfinite(R).all() and len(valid_idx) == R.shape[1])
+    if not comparable:
+        logger.warning('试验矩阵有缺失或不可比较列，不能把剩余试验当作完整多重检验集合')
     best_idx = max(valid_idx, key=lambda j: srs[j])
     srs_valid = [srs[j] for j in valid_idx]
 
@@ -340,14 +375,18 @@ def run_audit(input_path: str, output_path: str = None,
         'n_trials': len(names),
         'n_days': int(R.shape[0]),
         'return_unit': unit,
+        'date_range': df.attrs.get('date_range'),
+        'calendar_coverage': '未独立核验交易日完整性',
         'trial_sharpes': {names[j]: (round(srs[j], 3) if srs[j] is not None else None)
                           for j in range(len(names))},
-        'best_trial': names[best_idx],
-        'best_trial_sharpe': round(srs[best_idx], 3),
+        'best_trial': names[best_idx] if comparable else None,
+        'best_trial_sharpe': round(srs[best_idx], 3) if comparable else None,
         'n_trials_excluded': R.shape[1] - len(valid_idx),
     }
 
-    dsr_res = deflated_sharpe_ratio(R[:, best_idx], srs_valid)
+    dsr_res = (deflated_sharpe_ratio(R[:, best_idx], srs_valid) if comparable else
+               {'dsr': None, 'benchmark_sr': None, 'n_trials': len(names),
+                'note': '试验矩阵缺失或存在不可比较列，不能计算完整集合 DSR'})
     report['dsr'] = dsr_res
 
     pbo_res = pbo_cscv(R, n_splits=n_splits)
@@ -359,7 +398,7 @@ def run_audit(input_path: str, output_path: str = None,
     if dsr_res.get('dsr') is None and pbo_res.get('pbo') is None:
         verdict = 'INSUFFICIENT_DATA：试验/样本不足，无法校正'
     elif dsr_ok and pbo_ok:
-        verdict = 'PASS：多重检验校正通过'
+        verdict = 'DIAGNOSTIC_PASS：达到所选诊断阈值，不代表生产验收'
     elif not dsr_ok and pbo_res.get('pbo') is not None and pbo_res['pbo'] > 0.5:
         verdict = 'FAIL：DSR 未过且 PBO 过半，赢家大概率是运气'
     else:
@@ -380,8 +419,9 @@ def main():
     ap.add_argument('--input', required=True, help='试验矩阵 CSV（每列一个试验，每行一日收益）')
     ap.add_argument('--output', default=None, help='输出 JSON 报告路径')
     ap.add_argument('--splits', type=int, default=DEFAULT_SPLITS, help='PBO 时间块数（偶数）')
+    ap.add_argument('--return-unit', choices=['decimal', 'percent'], default=None, help='所有试验统一使用的收益单位')
     args = ap.parse_args()
-    report = run_audit(args.input, args.output, n_splits=args.splits)
+    report = run_audit(args.input, args.output, n_splits=args.splits, return_unit=args.return_unit)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

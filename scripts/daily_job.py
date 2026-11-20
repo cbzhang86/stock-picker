@@ -43,10 +43,48 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
+from contextlib import contextmanager
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 logger = logging.getLogger('daily_job')
+
+
+@contextmanager
+def job_lock(path):
+    """Nonblocking OS lock; the persistent lock file must never be unlinked."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fh = open(path, 'a+b')
+    acquired = False
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b'0')
+                fh.flush()
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                pass
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                pass
+        yield acquired
+    finally:
+        if acquired:
+            if os.name == 'nt':
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if not os.path.isdir(os.path.join(PROJECT_ROOT, 'core')):
@@ -175,7 +213,21 @@ def _precheck_quota() -> None:
             f"余量偏低，本次 eod 后续可能降级")
 
 
-def _run(script: str, extra_args: list = None) -> int:
+def _write_console(line):
+    """Keep console encoding or pipe failures from terminating the child."""
+    try:
+        sys.stdout.write(line)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        try:
+            sys.stdout.write(line.encode(encoding, errors='backslashreplace').decode(encoding))
+        except (OSError, UnicodeError, ValueError):
+            pass
+    except (OSError, ValueError):
+        pass
+
+
+def _run(script: str, extra_args: list = None, timeout_s=None, *, output_sink=None) -> int:
     """执行子脚本：实时透传输出到控制台，同时落盘运行日志
 
     失败语义（重要）：**任何情况下都不会把已启动的子进程再跑一遍**。
@@ -185,14 +237,19 @@ def _run(script: str, extra_args: list = None) -> int:
     cmd = [PY, os.path.join(PROJECT_ROOT, 'scripts', script)] + (extra_args or [])
     logger.info(f"执行: {' '.join(cmd)}")
     t0 = time.time()
-    log_path = _log_path()
+    try:
+        log_path = _log_path()
+    except Exception as e:
+        logger.warning('运行日志路径不可用（本次仅输出到控制台）: %s', e)
+        log_path = None
     # 子进程统一 utf-8 输出，避免 Windows 控制台代码页（cp936）与日志文件编码错配
     child_env = dict(os.environ)
     child_env.setdefault('PYTHONIOENCODING', 'utf-8')
 
     fh = None
     try:
-        fh = open(log_path, 'a', encoding='utf-8')
+        if log_path is not None:
+            fh = open(log_path, 'a', encoding='utf-8')
     except Exception as e:
         logger.warning(f"运行日志不可写（本次仅输出到控制台）: {e}")
 
@@ -201,10 +258,18 @@ def _run(script: str, extra_args: list = None) -> int:
     started = False
     try:
         if fh:
-            fh.write(f"\n{'=' * 72}\n"
-                     f"[{_beijing_now():%Y-%m-%d %H:%M:%S}] 执行: {' '.join(cmd)}\n"
-                     f"{'=' * 72}\n")
-            fh.flush()
+            try:
+                fh.write(f"\n{'=' * 72}\n"
+                         f"[{_beijing_now():%Y-%m-%d %H:%M:%S}] 执行: {' '.join(cmd)}\n"
+                         f"{'=' * 72}\n")
+                fh.flush()
+            except Exception as e:
+                logger.warning('运行日志写入失败（仅输出到控制台）: %s', e)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                fh = None
         proc = subprocess.Popen(
             cmd, cwd=PROJECT_ROOT, env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -217,25 +282,35 @@ def _run(script: str, extra_args: list = None) -> int:
         # 下一次 cron 并发写库/烧配额。
         # 用 watchdog 定时线程实现 kill（流式读取无法用 subprocess 的 timeout）。
         _watchdog = None
-        if _CHILD_TIMEOUT_S and _CHILD_TIMEOUT_S > 0:
+        effective_timeout = _CHILD_TIMEOUT_S if timeout_s is None else timeout_s
+        if effective_timeout and effective_timeout > 0:
             import threading as _th
 
             def _kill_on_timeout():
-                logger.error(f"{script} 超过看门狗上限 {_CHILD_TIMEOUT_S}s → 强制终止"
+                logger.error(f"{script} 超过看门狗上限 {effective_timeout}s → 强制终止"
                              f"（按设计不重跑）")
                 try:
                     proc.kill()
                 except Exception:
                     pass
 
-            _watchdog = _th.Timer(_CHILD_TIMEOUT_S, _kill_on_timeout)
+            _watchdog = _th.Timer(effective_timeout, _kill_on_timeout)
             _watchdog.daemon = True
             _watchdog.start()
         try:
+            handle_output = _write_console if output_sink is None else output_sink
             for line in proc.stdout:
-                sys.stdout.write(line)
+                handle_output(line)
                 if fh:
-                    fh.write(line)
+                    try:
+                        fh.write(line)
+                    except Exception as e:
+                        logger.warning('运行日志写入失败（仅输出到控制台）: %s', e)
+                        try:
+                            fh.close()
+                        except Exception:
+                            pass
+                        fh = None
             proc.wait()
         finally:
             if _watchdog is not None:
@@ -247,10 +322,13 @@ def _run(script: str, extra_args: list = None) -> int:
         if started:
             # 进程已启动 → 绝不重跑，仅记录并沿用其退出码
             logger.error(f"日志写入异常（进程已启动，不重跑）: {e}")
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
             rc = proc.returncode if proc is not None and proc.returncode is not None else 1
         else:
-            logger.warning(f"带日志执行失败（回退普通执行）: {e}")
-            rc = subprocess.call(cmd, cwd=PROJECT_ROOT)
+            logger.error(f"子进程未能启动，拒绝无超时回退: {e}")
+            rc = 1
     finally:
         dur = time.time() - t0
         if fh:
@@ -272,10 +350,41 @@ def _run(script: str, extra_args: list = None) -> int:
     return rc
 
 
-def _run_eod() -> int:
-    """交易日尾盘选股（含配额预检）"""
+def _run_eod(*, host_briefing=False) -> int:
+    """交易日短线简报，正式推荐时效由子进程校验。"""
+    from core.trading_calendar import is_trading_day_readonly
+    now = _beijing_now()
+    if is_trading_day_readonly(now.date()) is not True:
+        logger.error('交易日历未知或非交易日，拒绝尾盘任务')
+        return 1
     _precheck_quota()
-    return _run('eod_stock_picker.py', ['--mode', 'short'])
+    # Let the child finish its reference briefing if it starts late or crosses
+    # the formal window. The normal watchdog still bounds a hung child.
+    if not host_briefing:
+        return _run('eod_stock_picker.py', ['--mode', 'short'])
+
+    from reports.short_delivery import (CHILD_RESULT_PREFIX, HOST_BRIEFING_PREFIX,
+                                        read_current_briefing, save_expired_reference)
+    records = []
+
+    def collect(line):
+        if line.startswith(CHILD_RESULT_PREFIX):
+            records.append(line[len(CHILD_RESULT_PREFIX):])
+
+    rc = _run('eod_stock_picker.py', ['--mode', 'short'], output_sink=collect)
+    if rc != 0:
+        return rc
+    reports_dir = os.path.join(PROJECT_ROOT, 'data', 'reports')
+    finished = _beijing_now()
+    try:
+        result = read_current_briefing(records, reports_dir, started_at=now, finished_at=finished)
+        if result['status'] == 'formal_expired':
+            result = save_expired_reference(result, reports_dir, finished)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.error('本次简报交付验证未通过：%s', exc)
+        return 1
+    print(HOST_BRIEFING_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
+    return 0
 
 
 # ---- T10（2026-09-17）：周日全市场 K 线预取调度 ----
@@ -315,8 +424,25 @@ def _weekly_kline_prefetch_enabled() -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='每日统一调度入口')
-    parser.add_argument('--time-mode', choices=['auto', 'eod', 'prefetch'], default='auto')
+    parser.add_argument('--time-mode', choices=['auto', 'eod', 'prefetch', 'maintenance'], default='auto')
+    parser.add_argument('--host-briefing', action='store_true', help='向宿主输出已核验的本次简报 JSON')
+    parser.add_argument('--scheduled-date', type=date.fromisoformat, help='宿主提供的原排程北京时间日期')
     args = parser.parse_args()
+    if args.host_briefing and args.time_mode not in ('auto', 'eod'):
+        parser.error('--host-briefing 仅用于 auto 或 eod')
+    if args.scheduled_date is not None:
+        if not args.host_briefing:
+            parser.error('--scheduled-date 仅用于宿主交付')
+        now = _beijing_now()
+        if now.date() != args.scheduled_date:
+            from reports.short_delivery import HOST_BRIEFING_PREFIX
+
+            result = {'version': 1, 'status': 'no_new_report', 'date': now.date().isoformat(),
+                      'scheduled_date': args.scheduled_date.isoformat(), 'reason': 'scheduled_date_mismatch',
+                      'checked_at_beijing': now.isoformat(), 'briefing_path': None, 'briefing_sha256': None,
+                      'briefing_text': None, 'valid_until_beijing': None}
+            print(HOST_BRIEFING_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
+            return 0
 
     _prune_logs()
 
@@ -351,6 +477,21 @@ def main() -> int:
     from core.trading_calendar import beijing_now
     today = beijing_now().strftime('%Y-%m-%d')
 
+    # 尾盘路径只执行选股；备份和其他维护由独立盘后任务执行。
+    if args.time_mode == 'eod':
+        return _run_eod(host_briefing=args.host_briefing)
+    if args.time_mode == 'auto':
+        from core.trading_calendar import is_trading_day_readonly as is_trading_day
+        trading_day = is_trading_day(today)
+        if trading_day is None:
+            logger.error('交易日历不可用，拒绝自动调度')
+            return 1
+        if trading_day:
+            return _run_eod(host_briefing=args.host_briefing)
+    if args.time_mode == 'maintenance' and beijing_now().hour < 15:
+        logger.error('盘后维护须在15:00之后启动')
+        return 1
+
     # 2026-09-18 审查 P1-3：predictions.db 每日备份（实盘唯一真源，此前无任何备份）。
     # 放在主任务**之前**执行——即使当日选股流程失败/中断，也保证有可恢复快照。
     # 失败仅 warning（备份属保障性任务，不应阻断选股）。开关 maintenance.daily_db_backup。
@@ -360,35 +501,11 @@ def main() -> int:
         if brc != 0:
             logger.warning(f"predictions.db 备份返回 {brc}（不影响主任务）")
 
-    if args.time_mode == 'eod':
-        main_rc = _run_eod()
-    elif args.time_mode == 'prefetch':
-        main_rc = _run('prefetch_asharehub.py')
+    if args.time_mode == 'maintenance':
+        main_rc = 0
     else:
-        # auto：按交易日历分流
-        try:
-            from core.trading_calendar import is_trading_day, next_trading_day
-            is_td = is_trading_day(today)
-        except Exception as e:
-            logger.warning(f"交易日历不可用（{e}），按兜底逻辑处理")
-            is_td = None
-
-        if is_td is True:
-            logger.info(f"{today} 为交易日 → 尾盘选股")
-            main_rc = _run_eod()
-        elif is_td is False:
-            nxt = next_trading_day(today)
-            logger.info(f"{today} 为非交易日（下一交易日 {nxt}）→ ASHareHub 闲置配额预取")
-            main_rc = _run('prefetch_asharehub.py')
-        else:
-            # 日历不可用的兜底：周末跑预取（安全、有价值）；工作日跑选股但防污染落库
-            wd = datetime.now().weekday()
-            if wd >= 5:
-                logger.warning(f"日历不可用且今天为周末 → 预取（保守兜底）")
-                main_rc = _run('prefetch_asharehub.py')
-            else:
-                logger.warning("日历不可用且今天为工作日 → 选股（--skip-non-trading-day 防污染）")
-                main_rc = _run_eod()
+        # auto reaches here only after the read-only calendar confirmed a holiday.
+        main_rc = _run('prefetch_asharehub.py')
 
     # T10（2026-09-17）：周日全市场 K 线预取，防 kline_cache 覆盖塌缩。
     # 在现有主任务之后追加；prefetch 脚本自带断点续传（跳过 7 天内已抓的票），
@@ -421,4 +538,8 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    with job_lock(os.path.join(PROJECT_ROOT, 'data', 'cache', 'daily_job.lock')) as acquired:
+        if not acquired:
+            logger.error('另一调度任务仍在运行，本次不启动')
+            sys.exit(1)
+        sys.exit(main())

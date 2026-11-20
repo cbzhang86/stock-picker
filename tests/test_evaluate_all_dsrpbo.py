@@ -54,7 +54,7 @@ def _mkpanel(seed=3, n_days=40, n_factors=5):
     import numpy as np
     rng = np.random.default_rng(seed)
     cols = ['A', 'B', 'C', 'D', 'E'][:n_factors]
-    rows = {'date': [f'2026-07-{d+1:02d}' for d in range(n_days)]}
+    rows = {'date': pd.bdate_range('2026-07-01', periods=n_days).strftime('%Y-%m-%d')}
     for i, c in enumerate(cols):
         rows[c] = [round(0.1 + i * 0.04 + rng.uniform(-1.0, 1.0), 4)
                    for _ in range(n_days)]

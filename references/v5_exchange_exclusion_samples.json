@@ -1,0 +1,74 @@
+[
+  {
+    "code": "sz.002680",
+    "restriction": "delisting",
+    "active": true,
+    "effective_date": "2019-10-16",
+    "published_date": "2019-10-08",
+    "source": "https://www.szse.cn/disclosure/notice/company/t20191008_571144.html"
+  },
+  {
+    "code": "sz.002680",
+    "restriction": "delisting",
+    "active": false,
+    "effective_date": "2019-11-27",
+    "published_date": "2019-11-27",
+    "source": "https://disc.static.szse.cn/download/disc/disk02/finalpage/2019-11-27/343d8234-e87f-4893-889c-b5dcd5ed98a2.PDF"
+  },
+  {
+    "code": "sz.002680",
+    "restriction": "delisted",
+    "active": true,
+    "effective_date": "2019-11-27",
+    "published_date": "2019-11-27",
+    "source": "https://disc.static.szse.cn/download/disc/disk02/finalpage/2019-11-27/343d8234-e87f-4893-889c-b5dcd5ed98a2.PDF"
+  },
+  {
+    "code": "sz.300344",
+    "restriction": "delisting",
+    "active": true,
+    "effective_date": "2026-03-31",
+    "published_date": "2026-03-23",
+    "source": "https://www.szse.cn/www/disclosure/notice/t20260323_619573.html"
+  },
+  {
+    "code": "sz.300344",
+    "restriction": "delisting",
+    "active": false,
+    "effective_date": "2026-04-22",
+    "published_date": "2026-04-22",
+    "source": "https://disc.static.szse.cn/disc/disk03/finalpage/2026-04-22/17065510-f23a-4c5d-858f-0ea5dca66e82.PDF"
+  },
+  {
+    "code": "sz.300344",
+    "restriction": "delisted",
+    "active": true,
+    "effective_date": "2026-04-22",
+    "published_date": "2026-04-22",
+    "source": "https://disc.static.szse.cn/disc/disk03/finalpage/2026-04-22/17065510-f23a-4c5d-858f-0ea5dca66e82.PDF"
+  },
+  {
+    "code": "sh.688287",
+    "restriction": "delisting",
+    "active": true,
+    "effective_date": "2026-05-19",
+    "published_date": "2026-05-12",
+    "source": "https://static.cninfo.com.cn/finalpage/2026-05-12/1225292541.PDF"
+  },
+  {
+    "code": "sh.688287",
+    "restriction": "delisting",
+    "active": false,
+    "effective_date": "2026-06-10",
+    "published_date": "2026-06-08",
+    "source": "https://www.sse.com.cn/disclosure/announcement/listing/stock/c/c_20260608_10821090.shtml"
+  },
+  {
+    "code": "sh.688287",
+    "restriction": "delisted",
+    "active": true,
+    "effective_date": "2026-06-10",
+    "published_date": "2026-06-08",
+    "source": "https://www.sse.com.cn/disclosure/announcement/listing/stock/c/c_20260608_10821090.shtml"
+  }
+]

@@ -43,6 +43,8 @@ class TestKlineCacheColumns(unittest.TestCase):
         self.code = '600000'
         self.start = '2026-01-01'
         self.end = '2026-03-01'
+        # 该测试仅检查冷热列集；模拟数据只覆盖前 30 个工作日。
+        self.de._required_kline_date = mock.MagicMock(return_value=_raw_kline()['date'].iloc[-1].date())
 
     def test_cold_and_hot_cache_return_identical_columns(self):
         raw = _raw_kline()

@@ -90,7 +90,7 @@ class TestShadowIntegration(unittest.TestCase):
         self._PT = PredictionTracker
 
     def tearDown(self):
-        for suffix in ('', '-wal', '-shm'):
+        for suffix in ('', '-wal', '-shm', '.backup'):
             p = self.db + suffix
             if os.path.exists(p):
                 try:
@@ -112,16 +112,20 @@ class TestShadowIntegration(unittest.TestCase):
                 return recs
 
         orig = (eod.ShortTermStrategy, eod.FactorDataCollector, eod.PredictionTracker,
-                cal.is_trading_day)
+                cal.is_trading_day_readonly)
         eod.ShortTermStrategy = _StubStrategy
         eod.FactorDataCollector = _StubCollector
         eod.PredictionTracker = partial(self._PT, db_path=self.db)
-        cal.is_trading_day = lambda d: trading_day
+        cal.is_trading_day_readonly = lambda d: trading_day
         try:
-            out = eod.run_short_term({'short_term': {'shadow_enabled': True}})
+            from unittest.mock import patch
+            # 本测试隔离影子账本，行情时效由专门测试覆盖。
+            with patch('core.data_quality_monitor.DataQualityMonitor.recommendation_freshness_reason',
+                       return_value=None):
+                out = eod.run_short_term({'short_term': {'shadow_enabled': True}})
         finally:
             (eod.ShortTermStrategy, eod.FactorDataCollector, eod.PredictionTracker,
-             cal.is_trading_day) = orig
+             cal.is_trading_day_readonly) = orig
         return out
 
     def _counts(self):
@@ -139,11 +143,14 @@ class TestShadowIntegration(unittest.TestCase):
         return short, shadow
 
     # ── B1 正常推荐日 ──
-    def test_normal_day_writes_short_not_shadow(self):
+    def test_direct_normal_run_does_not_publish_short_or_shadow(self):
+        from scripts.migrate_v5_prediction_provenance import migrate
+        self._PT(db_path=self.db)
+        migrate(self.db, self.db + '.backup')
         self._run([{'code': '600001', 'name': 'a', 'score': 80, 'rating': '增持',
-                    'price': 10.0, 'breakdown': {}}])
+                    'price': 10.0, 'breakdown': {}, 'quote_cutoff': '20261110144900'}])
         short, shadow = self._counts()
-        self.assertEqual(short, 1, '正常日应写 mode=short')
+        self.assertEqual(short, 0, '直接调用不能绕过带报告事务的正式发布入口')
         self.assertEqual(shadow, 0, '正常日不得写 shadow')
 
     # ── B2 空仓日（no_qualified）──

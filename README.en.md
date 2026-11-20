@@ -10,7 +10,9 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **Status (2026-09-21)**: Code frozen (stable v-G), entering observation period. 565 unit tests + 9/0 gate all green.
+> **Current development baseline**: At least 754 unit tests; consult the latest isolated test run for results. V5 is not production accepted.
+>
+> **Historical status (2026-09-21)**: Code frozen (stable v-G), entering observation period. 565 unit tests + 9/0 gate all green.
 
 ---
 
@@ -119,7 +121,7 @@ export ASHAREHUB_API_KEY="ash_your_key_here"
 python scripts/eod_stock_picker.py --mode short
 ```
 
-You'll see: 5200+ stock codes → full market quotes → Tonghuashun hot stocks → prefilter → preliminary scoring → Top 200 deep evaluation → big-deal cache → final recommendations. About 2 minutes later, the daily briefing is output with market overview, theme heat TOP10, short-term rankings, long-term picks.
+The formal short recommendation window runs from 14:45 until 14:57 Beijing time. The same command produces a reference briefing if it starts or finishes outside that window. It includes the actual quote timestamps, available market observations and any candidates already calculated. Separate reference files are saved as `data/reports/short_DATE_attempt_TIME_briefing.md`.
 
 ### Other Commands
 

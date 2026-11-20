@@ -1,10 +1,10 @@
 """
-权重校准器 — 让权重跟随真实样本外 IC，而不是研报中位数
+旧版 IC 权重研究工具；结果不构成 V5 生产权重依据。
 
 设计背景
 --------
 config.yml 里的权重起点来自"A 股量化研报中位数"（资金流+动量共 50%），
-但样本外 IC 验证（core/oos_validator.py）显示这套权重与实测方向严重背离：
+旧版 IC 面板曾得到以下结果；历史时点、成交与成本口径尚未验证：
 
   因子            当前权重   跨口径稳健 OOS IC
   capital_flow     0.35     弱正（方向一致，幅度未达显著）
@@ -14,7 +14,7 @@ config.yml 里的权重起点来自"A 股量化研报中位数"（资金流+动�
   hot_theme        0.10     正向（hold1d t=2.17、overnight t=2.70）
   dragon_tiger     0.05     噪声
 
-即：权重第二高的因子（momentum 0.25）是实测最反向的因子。
+这些数字只能作为旧研究记录，不能据此认定生产因子方向或策略优劣。
 
 核心防过拟合设计
 ----------------
@@ -25,7 +25,7 @@ config.yml 里的权重起点来自"A 股量化研报中位数"（资金流+动�
 2. **负 IC 归零**：反向因子不给权重（不做"取反"，因为反向的稳定性未经
    独立样本确认，贸然取反风险更大；建议的做法是先降权观察）。
 3. **坍缩保护**：单因子上限 0.50（比 feedback/optimizer.py 的 0.8 更严）。
-4. **三段式**：默认只产出建议报告，必须显式 --apply 才写入文件。
+4. **研究限定**：只产出研究报告，当前禁止通过本工具写入生产权重。
 
 用法：
   # 只出建议（默认）
@@ -34,8 +34,7 @@ config.yml 里的权重起点来自"A 股量化研报中位数"（资金流+动�
   # 用指定口径组合
   python scripts/calibrate_weights.py --conventions hold1d overnight
 
-  # 审批后写入 v1.json
-  python scripts/calibrate_weights.py --apply
+  # --apply 无论是否附加旧确认参数均会被拒绝
 """
 
 import argparse
@@ -764,13 +763,15 @@ def build_ic_matrix(ic_data: dict) -> 'pd.DataFrame | None':
 
 def build_report(consensus, current, proposed, sources, detail, primary) -> str:
     lines = []
-    lines.append('# 权重校准建议（基于样本外 IC）')
+    lines.append('# 旧版 IC 权重研究（不可用于生产切换）')
     lines.append('')
+    lines.append('> 旧数据的历史时点、可执行成交及独立样本外比较尚未验证；'
+                 '本报告仅供研究，不能证明模型或权重优劣。')
     lines.append(f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"- 证据来源：{', '.join(sources)}")
     lines.append(f"- 主口径：**{primary}**（定强度）；其余口径用于一致性折扣")
     lines.append(f"- 单因子上限：{MAX_SINGLE_WEIGHT:.0%}（坍缩保护）")
-    lines.append(f"- 先验：等权（当前权重源自研报中位数，已被实测推翻，不作为锚点）")
+    lines.append(f"- 先验：等权（研究假设，并非已验证的生产选择）")
     if detail:
         lines.append(f"- 对 IC 意见的信任度 λ = **{detail.get('lambda')}**"
                      f"（最高可靠性 {detail.get('reliability')}，"
@@ -827,8 +828,7 @@ def build_report(consensus, current, proposed, sources, detail, primary) -> str:
                          f"{abs(consensus[f]['t_stat']):.2f} < 1，统计上不显著。")
     lines.extend(flags if flags else ['- 无'])
     lines.append('')
-    lines.append('> 本脚本默认只产出建议。`--apply` 才会写入 data/weights/v1.json，')
-    lines.append('> 写入前会先备份当前权重到 v1.backup_<时间戳>.json。')
+    lines.append('> 本旧校准器禁止写入生产权重；生产切换须先完成独立时点、成交和样本外验收。')
     return '\n'.join(lines)
 
 
@@ -846,7 +846,7 @@ def main():
                         help='启用因子相关性折扣（需主口径报告含 factor_corr 矩阵，P2-L）')
     parser.add_argument('--out', help='报告输出路径')
     parser.add_argument('--apply', action='store_true',
-                        help='写入 data/weights/v1.json（默认只出建议）')
+                        help='旧参数；当前拒绝写入生产权重')
     # 2026-09-19（全项目深查 P2-1）：目标函数冲突闸门。
     # 本脚本以「跨口径 IC 共识」为优化目标；而 2026-09-19 的权重实证（方案G）
     # 证明 **IC ≠ 尾部收益** —— 等权 4 腿方案 IC 最高（0.0743）但 Top5 日均超额
@@ -874,21 +874,21 @@ def main():
                              '"momentum:reversal_20d"；置空字符串可关闭去重')
     args = parser.parse_args()
 
-    # 目标函数冲突闸门（2026-09-19 深查 P2-1）——前置到解析后立即判定（fail-fast），
-    # 避免跑完全部分析才拒绝写入。理由见下方 --accept-ic-objective 定义。
-    if args.apply and not args.accept_ic_objective:
+    # The legacy IC path cannot establish the evidence needed for production.
+    if args.apply:
         print("=" * 72)
-        print("⛔ 拒绝写入：--apply 需要同时给出 --accept-ic-objective")
+        print("⛔ 拒绝写入：旧 IC 校准器不具备 V5 生产验收证据")
         print("=" * 72)
-        print("原因：本校准器以「跨口径 IC 共识」为目标，而 2026-09-19 的实证证明")
-        print("      IC ≠ 尾部收益（等权方案 IC 最高却几乎不赚钱；纯 hot_theme IC")
-        print("      最低却有 +1.572%/日）。当前生效的 G 方案是按 Top-N 尾部收益")
-        print("      并经训练/持有切分确认的，直接 --apply 可能静默覆盖它。")
-        print("若确认要用 IC 目标覆盖当前权重：")
-        print("  python scripts/calibrate_weights.py --apply --accept-ic-objective")
+        print("旧报告无法证明尾盘时点、可执行成交、统一成本及独立样本外有效。")
+        print("--accept-ic-objective 不替代这些证据；不修改生产权重。")
         return 2
 
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    production_weights = os.path.join(project_root, 'data', 'weights', 'v1.json')
+    if (args.out and os.path.normcase(os.path.realpath(args.out)) ==
+            os.path.normcase(os.path.realpath(production_weights))):
+        print('⛔ 研究报告不能覆盖生产权重；不修改生产权重。')
+        return 2
     reports_dir = os.path.join(project_root, 'data', 'reports')
 
     # 1. 加载各口径 IC 结果
@@ -954,7 +954,8 @@ def main():
             return 1   # 同上
         logger.info(f"ICIR 校准: {note}")
         proposed = {**current, **proposed_icir}
-        report = (f"ICIR 校准建议（主口径 {args.primary}，单因子上限 {args.icir_cap}）\n"
+        report = (f"旧版 ICIR 研究（不可用于生产切换；时点、成交和独立样本外尚未验证）\n"
+                  f"主口径 {args.primary}，单因子上限 {args.icir_cap}\n"
                   f"{'=' * 45}\n{note}\n当前权重来源: v1.json\n\n"
                   + "\n".join(f"  {k}: {current.get(k, 0):.2%} → {v:.2%}"
                               for k, v in sorted(proposed_icir.items(),
@@ -1026,7 +1027,7 @@ def main():
             os.replace(v1_tmp, v1_path)
             logger.info(f"ICIR 权重已写入: {v1_path}（Σ={_sum:.6f}）")
         else:
-            print("\n⚠️ 未写入。确认无误后加 --apply 生效。")
+            print("\n未写入；旧校准器不支持将研究结果应用于生产。")
         return
 
     # 2. 综合多口径证据
@@ -1100,7 +1101,7 @@ def main():
         logger.info("⚠️ 注意：ScoringModel 加载优先级 v1.json > config.yml，"
                     "config.yml 中的权重此后将被忽略")
     else:
-        print("\n⚠️ 未写入。确认无误后加 --apply 生效。")
+        print("\n未写入；旧校准器不支持将研究结果应用于生产。")
 
 
 if __name__ == '__main__':

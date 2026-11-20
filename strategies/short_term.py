@@ -2,18 +2,13 @@
 短线尾盘策略
 
 核心逻辑：
-  尾盘（14:50-15:00）全市场扫描 → 多因子评分 → 推荐Top N
+  尾盘连续竞价（目标 14:50，截止 14:57）扫描 → 多因子评分 → 人工决策
   如果市场赚钱效应差，自动跳过推荐。
 
-权重分配（config.yml 实际权重）：
-  主力资金流 25% + 动量 25% + 技术形态 15% + 量价配合 10%
-  + 北向资金 10% + 热点题材 10% + 龙虎榜 5%
-  （risk 是过滤层，不占权重）
+因子及权重以运行时实际加载的评分模型为准；当前模型尚未完成独立样本外验证。
 
-卖出规则：
-  - 止盈：T+1 开盘+2% 以上分批止盈
-  - 止损：T+1 开盘-2% 或 收盘跌破MA5
-  - 时间止损：T+3 日无表现
+当前目标为买入后下一交易日卖出；停牌或无法成交时须记录未成交并延后。
+旧回测的卖出参数及 T+3 时间止损不构成已验证的 T+1 退出方案。
 """
 
 import json
@@ -119,6 +114,9 @@ class ShortTermStrategy(BaseStrategy):
         """
         logger.info("=" * 50)
         logger.info("短线尾盘策略运行中...")
+        self._run_started = time.perf_counter()
+        self._run_timings = {}
+        self._stop_reason = None
 
         # 回测模式标志（从 market_data 传入，非回测时为 False）
         is_backtest = market_data and market_data.get('backtest_mode', False)
@@ -141,12 +139,45 @@ class ShortTermStrategy(BaseStrategy):
             quotes_df = market_data.get('quotes_df')
         else:
             quotes_df = self.data_engine.get_all_quotes()
+        if not is_backtest:
+            self._last_quote_snapshot = quotes_df
+        self._run_timings['quotes_seconds'] = round(time.perf_counter() - self._run_started, 3)
 
         if quotes_df is None or quotes_df.empty:
             logger.warning("无可用的行情数据，策略跳过")
             self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
                                    _vb_scale, _ls_scale, _killswitch, _recommended, is_backtest)
             return []
+
+        if not is_backtest:
+            from core.data_quality_monitor import DataQualityMonitor
+            from core.trading_calendar import beijing_now
+            now = beijing_now()
+            quotes_df, stale_reason = DataQualityMonitor.fresh_quotes(quotes_df, now)
+            stale_reason = DataQualityMonitor.decision_window_reason(now) or stale_reason
+            if stale_reason:
+                logger.warning('数据时效熔断：%s', stale_reason)
+                self._stop_reason = stale_reason
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, _recommended, is_backtest)
+                return [{'skip_reason': '数据时效熔断：' + stale_reason,
+                         'data_source_status': self._safe_data_source_status()}]
+
+            try:
+                uses_liq_dev = float(self.scoring_model.get_weights('short').get('liq_dev', 0) or 0) != 0
+            except (TypeError, ValueError):
+                uses_liq_dev = True
+            # No alternative weighting has been validated on the matching
+            # point-in-time data, execution, costs and independent holdout.
+            reason = (DataQualityMonitor.liq_dev_decision_time_reason() if uses_liq_dev else
+                      DataQualityMonitor.short_model_validation_reason())
+            if reason:
+                self._stop_reason = reason
+                logger.warning('模型口径熔断：%s', reason)
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, [], is_backtest)
+                return [{'skip_reason': '模型口径熔断：' + reason,
+                         'data_source_status': self._safe_data_source_status()}]
 
         logger.info(f"全市场共 {len(quotes_df)} 只股票")
 
@@ -168,6 +199,7 @@ class ShortTermStrategy(BaseStrategy):
                 hot_codes = set(str(c).zfill(6) for c in hot_df['代码'].tolist() if pd.notna(c))
                 logger.info(f"同花顺强势股: {len(hot_codes)} 只有题材归因标签")
         market_assessment = self._assess_market(quotes_df, hot_df, is_backtest=is_backtest)
+        self._run_timings['market_done_seconds'] = round(time.perf_counter() - self._run_started, 3)
         _market = market_assessment
         logger.info(f"市场环境综合评分: {market_assessment['total']}/100 "
                      f"({market_assessment['level']})")
@@ -298,6 +330,7 @@ class ShortTermStrategy(BaseStrategy):
             logger.warning(f"lockup 缓存预热失败(已熔断): {str(e)[:60]}")
 
         candidates = self._prefilter(quotes_df)
+        self._run_timings['prefilter_done_seconds'] = round(time.perf_counter() - self._run_started, 3)
         logger.info(f"预过滤后 {len(candidates)} 只进入详评")
 
         if len(candidates) == 0:
@@ -306,8 +339,33 @@ class ShortTermStrategy(BaseStrategy):
                                    _vb_scale, _ls_scale, _killswitch, _recommended, is_backtest)
             return []
 
+        if not is_backtest and float(self.scoring_model.get_weights('short').get('volume_price', 0) or 0) > 0:
+            original_count = len(candidates)
+            candidates, ratio_reason = DataQualityMonitor.candidates_with_volume_ratio(candidates)
+            if ratio_reason:
+                self._stop_reason = ratio_reason
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, [], is_backtest)
+                return [{'skip_reason': '数据质量熔断：' + ratio_reason,
+                         'data_source_status': self._safe_data_source_status()}]
+            logger.info('量比覆盖检查：%d/%d，缺失候选不进入评分', len(candidates), original_count)
+
         # 3. 获取详细数据（回测模式传入日期限制）
         enriched = self._enrich_data(candidates, hot_codes, is_backtest=is_backtest, backtest_date=backtest_date)
+        self._run_timings['enrich_done_seconds'] = round(time.perf_counter() - self._run_started, 3)
+
+        if not is_backtest and float(self.scoring_model.get_weights('short').get('liq_dev', 0) or 0) != 0:
+            amount_reason = DataQualityMonitor.amount_factor_coverage_reason(enriched)
+            if amount_reason:
+                self._stop_reason = amount_reason
+                logger.warning('数据质量熔断：%s', amount_reason)
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, [], is_backtest)
+                return [{'skip_reason': '数据质量熔断：' + amount_reason,
+                         'data_source_status': self._safe_data_source_status()}]
+            before_amount_filter = len(enriched)
+            enriched = DataQualityMonitor.amount_factor_valid_candidates(enriched)
+            logger.info('成交额因子有效候选：%d/%d', len(enriched), before_amount_filter)
 
         # 4. 评分 + 排序
         # _diag：接收 rank_stocks 的门槛诊断（全部候选被 min_score 清零时，
@@ -510,6 +568,47 @@ class ShortTermStrategy(BaseStrategy):
                 rec['shadow_reason'] = self._shadow_reason
             logger.info(f"影子模式输出 {len(recommendations)} 条（标记 shadow，仅落库不下发）")
 
+        if not is_backtest and recommendations:
+            # Recheck at delivery: enrichment can take several minutes.
+            now = beijing_now()
+            checked, stale_reason = DataQualityMonitor.fresh_quotes(quotes_df, now)
+            stale_reason = DataQualityMonitor.decision_window_reason(now) or stale_reason
+            stale_reason = stale_reason or DataQualityMonitor.universe_provenance_reason(quotes_df)
+            required_date = DataEngine._required_kline_date(now.date().isoformat())
+            stale_reason = stale_reason or DataQualityMonitor.recommendation_kline_reason(recommendations, required_date, now)
+            selected = {str(r.get('code', '')).zfill(6) for r in recommendations}
+            available = set(checked['code'].astype(str).str.zfill(6)) if 'code' in checked else set()
+            if stale_reason or not selected.issubset(available):
+                reason = stale_reason or '推荐标的行情在计算期间过期'
+                logger.warning('数据时效熔断：%s', reason)
+                self._stop_reason = reason
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, [], is_backtest)
+                return [{'skip_reason': '数据时效熔断：' + reason,
+                         'data_source_status': self._safe_data_source_status()}]
+            selected_quotes = checked[checked['code'].astype(str).str.zfill(6).isin(selected)]
+            ask_reason = (DataQualityMonitor.selected_quote_trade_reason(selected_quotes, selected) or
+                          DataQualityMonitor.selected_ask_reason(selected_quotes, selected))
+            if ask_reason:
+                self._stop_reason = ask_reason
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, [], is_backtest)
+                return [{'skip_reason': '盘口质量熔断：' + ask_reason,
+                         'data_source_status': self._safe_data_source_status()}]
+            cutoff = str(selected_quotes['quote_time'].min())
+            universe_description = quotes_df.attrs.get('universe_description', '股票池范围未记录')
+            for rec in recommendations:
+                rec['quote_cutoff'] = cutoff
+                rec['universe_description'] = universe_description
+                rec['universe_snapshot_id'] = quotes_df.attrs.get('universe_snapshot_id')
+                rec['universe_observed_at'] = quotes_df.attrs.get('universe_observed_at')
+                quote = selected_quotes[selected_quotes['code'].astype(str).str.zfill(6) == str(rec['code']).zfill(6)].iloc[0]
+                rec['quote_source_time'] = str(quote['quote_time'])
+                rec['ask1_price'] = float(quote['ask1_price'])
+                rec['ask1_qty_raw'] = float(quote['ask1_qty_raw'])
+                rec['ask1_qty_unit'] = 'source_native_unknown'
+                rec['quote_received_at'] = str(quote['quote_received_at'])
+
         # T5（2026-09-17）：推荐确定后持久化运行期信息（纯新增，不改选股逻辑）
         _recommended = recommendations
         self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
@@ -644,6 +743,8 @@ class ShortTermStrategy(BaseStrategy):
                 'run_id': run_id,
                 'date': date_str,
                 'mode': 'short',
+                # 此处只完成策略选择，尚未通过报告交付前的最终时效检查。
+                'publication_status': 'candidate_only',
                 'market': {
                     'total': market.get('total') if isinstance(market, dict) else None,
                     'level': market.get('level') if isinstance(market, dict) else None,
@@ -657,8 +758,12 @@ class ShortTermStrategy(BaseStrategy):
                 'regime': regime,
                 'recommended': recs_out,
                 'data_source_status': self._safe_data_source_status(),
+                'stop_reason': getattr(self, '_stop_reason', None),
+                'timings': {**getattr(self, '_run_timings', {}),
+                            'total_seconds': round(time.perf_counter() - self._run_started, 3)
+                            if hasattr(self, '_run_started') else None},
             }
-            with open(path, 'w', encoding='utf-8') as f:
+            with open(path, 'x', encoding='utf-8') as f:
                 json.dump(ctx, f, ensure_ascii=False, indent=2, default=str)
             logger.info(f"run_context 已写入: {path}")
         except Exception as e:
@@ -918,7 +1023,7 @@ class ShortTermStrategy(BaseStrategy):
                 'pct_chg': row.get('pct_chg', 0),
                 'amount': row.get('amount', 0),
                 'turnover': row.get('turnover', 0),
-                'volume_ratio': row.get('volume_ratio', 1),
+                'volume_ratio': row.get('volume_ratio'),
                 'pe': row.get('pe', None),
                 'pb': row.get('pb', None),
                 'name_raw': row.get('name', ''),
@@ -1332,7 +1437,7 @@ class ShortTermStrategy(BaseStrategy):
                     bt_start = (datetime.strptime(backtest_date, '%Y-%m-%d') - timedelta(days=120)).strftime('%Y-%m-%d')
                     kline = self.data_engine.get_kline(code, start_date=bt_start, end_date=bt_end)
                 else:
-                    kline = self.data_engine.get_kline(code)
+                    kline = self.data_engine.get_kline(code, require_provenance=True)
                 if kline is not None and not kline.empty and len(kline) >= 20:
                     close = kline['close']
                     high = kline.get('high', close)
@@ -1524,10 +1629,10 @@ class ShortTermStrategy(BaseStrategy):
             _td = int(_sell.get('time_stop_days', 3) or 3)
         except (TypeError, ValueError):
             _tp, _sl, _td = 0.02, -0.02, 3
-        return (f"短线尾盘策略: T+0 尾盘选股（14:50），买入时点与卖出一律按 "
-                f"config.yml 的约定执行——backtest 口径为 T+1 开盘买入，"
-                f"实盘为尾盘买入（两者相差一个隔夜跳空，见 oos_validator 说明）；"
-                f"卖出按 config.yml > sell 规则（止盈 {_tp:.0%} / 止损 {_sl:.0%} / "
-                f"T+{_td} 时间止损）。"
+        return (f"短线尾盘策略: 目标当日连续竞价尾盘（14:50，14:57 前）供人工决定买入，"
+                f"目标下一交易日卖出；停牌或无法成交时保留未成交并延后。"
+                f"旧 backtest 口径为次日开盘买入，与该目标不一致；"
+                f"其配置参数（止盈 {_tp:.0%} / 止损 {_sl:.0%} / "
+                f"T+{_td} 时间止损）不是已验证的次日退出方案。"
                 f"实际生效因子权重: {weight_desc}。"
                 f"含市场环境评估，极差市自动跳过。")

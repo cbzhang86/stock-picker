@@ -8,6 +8,8 @@
 """
 
 import sqlite3
+import hashlib
+from contextlib import closing
 from core import numeric
 import json
 import math
@@ -117,6 +119,75 @@ class PredictionTracker:
         finally:
             if conn:
                 conn.close()
+
+    def log_short_batch(self, date: str, recommendations: list, *, report_text=None, briefing_text=None,
+                        validate_at_commit=False) -> bool:
+        """Insert one complete short batch under a SQLite write lock, or none."""
+        if not recommendations:
+            return False
+        if not isinstance(report_text, str) or not report_text or not isinstance(briefing_text, str) or not briefing_text:
+            raise ValueError('正式推荐必须附带完整报告与简报')
+        from core.trading_calendar import beijing_now
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            now = beijing_now()
+            created = now.isoformat(sep=' ')
+            if validate_at_commit:
+                from core.data_quality_monitor import DataQualityMonitor
+                from core.trading_calendar import is_trading_day_readonly
+                if (now.date().isoformat() != date or is_trading_day_readonly(now.date()) is not True or
+                        DataQualityMonitor.recommendation_freshness_reason(
+                            recommendations, now, require_quote_evidence=True)):
+                    raise ValueError('获得写锁时推荐已过期或交易日不可验证')
+            if conn.execute("SELECT 1 FROM predictions WHERE date=? AND mode='short' LIMIT 1", (date,)).fetchone():
+                return False
+            for rec in recommendations:
+                code = str(rec.get('code') or '').strip()
+                if not code or not code.isdigit() or len(code) > 6:
+                    raise ValueError('推荐代码无效，批次未写入')
+                cutoff = str(rec.get('quote_cutoff') or '')
+                if len(cutoff) != 14 or not cutoff.isdigit():
+                    raise ValueError('推荐缺少有效行情截止时间，批次未写入')
+                cur = conn.execute("""INSERT INTO predictions
+                    (date,code,name,mode,score,rating,buy_price,model_version,factor_scores,created_at)
+                    VALUES (?,?,?,'short',?,?,?,?,?,?)""",
+                    (date, code.zfill(6), rec.get('name', ''), rec.get('score', 0),
+                     rec.get('rating', ''), rec.get('price', 0), 'v1',
+                     json.dumps(rec.get('breakdown', {}), ensure_ascii=False, default=str), created))
+                conn.execute('''INSERT INTO prediction_provenance_v5
+                    (prediction_id,quote_cutoff,source,created_at,quote_source_time,quote_received_at)
+                    VALUES (?,?,?,?,?,?)''',
+                    (cur.lastrowid, cutoff, 'tencent_quote', created,
+                     rec.get('quote_source_time'), rec.get('quote_received_at')))
+            conn.execute('INSERT INTO recommendation_outbox_v5 VALUES (?,?,?,?)',
+                         (date, report_text, briefing_text, created))
+            return True
+
+    def record_short_artifacts(self, date: str, report_path: str, briefing_path: str) -> bool:
+        """Record verified file contents, not user delivery or trading action."""
+        from core.trading_calendar import beijing_now
+        from pathlib import Path
+        paths = [Path(report_path).resolve(), Path(briefing_path).resolve()]
+        if paths[0] == paths[1]:
+            raise ValueError('报告与简报必须是不同文件')
+        contents = [path.read_bytes() for path in paths]
+        hashes = [hashlib.sha256(content).hexdigest() for content in contents]
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            outbox = conn.execute('SELECT report_text,briefing_text FROM recommendation_outbox_v5 WHERE date=?',
+                                  (date,)).fetchone()
+            if outbox is None or [text.encode('utf-8') for text in outbox] != contents:
+                raise ValueError('报告文件与事务记录不一致')
+            existing = conn.execute('''SELECT report_path,briefing_path,report_sha256,briefing_sha256
+                                       FROM recommendation_artifacts_v5 WHERE date=?''', (date,)).fetchone()
+            values = (str(paths[0]), str(paths[1]), hashes[0], hashes[1])
+            if existing is not None:
+                if existing != values:
+                    raise ValueError('当日已有不同的报告文件审计记录')
+                return False
+            conn.execute('INSERT INTO recommendation_artifacts_v5 VALUES (?,?,?,?,?,?)',
+                         (date, *values, beijing_now().isoformat()))
+            return True
 
     def log_prediction(self, date: str, code: str, name: str, mode: str,
                        score: float, rating: str, buy_price: float,
@@ -409,6 +480,8 @@ class PredictionTracker:
             'avg_return_t1': round(avg_t1, 2) if avg_t1 else 0,
             'avg_return_t5': round(avg_t5, 2) if avg_t5 else 0,
             'total_records': total_t1,
+            'total_t1': total_t1,
+            'total_t5': total_t5,
         }
 
     def get_pending_outcomes(self) -> List[Dict]:

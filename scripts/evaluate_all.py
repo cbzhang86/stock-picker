@@ -251,9 +251,9 @@ def _dsr_pbo_gate():
     t_sqrt = ((n_days or 0) - 1) ** 0.5
     # √(T−1)：本仓库 test 段仅约 15 个交易日，统计功效低，故仅 WARN
     dsr_msg = (f"DSR={dsr_val}（n_trials={n_trials}，口径=试验矩阵列数="
-               f"候选因子/权重配置数，保守近似）；n_days={n_days}。"
+               f"候选因子/权重配置数，未核验独立试验数）；n_days={n_days}。"
                f"√(T−1)≈{t_sqrt:.2f} 样本短→功效低，仅告警不阻断。"
-               f"DSR≥0.95 视为通过多重检验校正。")
+               f"DSR 是统计诊断，不代表独立样本外验证或生产验收。")
     pbo_msg = (f"PBO={pbo_val}（n_trials={n_trials}，口径同上）；n_days={n_days}。"
                f"PBO>0.5 表示选择流程大概率过拟合（训练赢家样本外跑输中位数），"
                f"本仓库样本短→仅告警不阻断，需结合 DSR 与经济逻辑判断。")
@@ -314,4 +314,4 @@ if FAIL:
     for name, err in FAIL:
         print(f"  FAIL: {name} — {err}")
     sys.exit(1)
-print("全部通过 ✅")
+print("基础回归检查通过；跳过项未验证，本结果不代表生产验收。")

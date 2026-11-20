@@ -18,6 +18,7 @@
 """
 
 import os
+import sqlite3
 import atexit
 import math
 from core import numeric
@@ -151,7 +152,7 @@ class DataEngine:
     # 配额上限的任何路径都不得击穿"日配额 100"这一硬约束。
     ASHAREHUB_PROD_FLOOR = 55
 
-    def __init__(self, config: dict = None):
+    def __init__(self, config: dict = None, *, initialize_legacy: bool = True):
         self.config = config or {}
         self.cache = TTLCache(maxsize=100, ttl=60)
         self._all_codes = None
@@ -175,20 +176,26 @@ class DataEngine:
         self._kline_cache_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'kline_cache.db'
         )
-        self._init_kline_cache()
+        self._v5_kline_cache_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'kline_verified_v5.db'
+        )
+        if initialize_legacy:
+            self._init_kline_cache()
 
         # AShareHub 非交易日预取缓存（technical/concepts/financial 低频数据，
         # 周六用闲置配额预取 → 交易日读缓存不烧配额）
         self._asharehub_prefetch_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'asharehub_prefetch.db'
         )
-        self._init_asharehub_prefetch()
+        if initialize_legacy:
+            self._init_asharehub_prefetch()
 
         # 东财预取缓存（板块归属/龙虎榜，限流+WAF，非交易日预取到本地缓存）
         self._eastmoney_prefetch_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'eastmoney_prefetch.db'
         )
-        self._init_eastmoney_prefetch()
+        if initialize_legacy:
+            self._init_eastmoney_prefetch()
 
         # 预取模式：预取脚本置 True，强制 live 拉取（绕过缓存读）。
         # 否则周六预取会命中上周缓存 → 写回同样内容 → 数据永不刷新。
@@ -598,7 +605,7 @@ class DataEngine:
         try:
             client = self._get_mootdx_client()
             code6 = str(code).zfill(6)
-            klines = client.bars(symbol=code6, category=4, offset=600)
+            klines = client.bars(symbol=code6, frequency=9, offset=600)
             if klines is not None and len(klines) > 0:
                 import pandas as _pd
                 df = _pd.DataFrame(klines)
@@ -662,6 +669,44 @@ class DataEngine:
             logger.warning(f"新浪K线失败 {code}: {str(e)[:50]}")
         return None
 
+    def _fetch_kline_eastmoney_raw(self, code: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """Eastmoney daily unadjusted bars; amount in yuan, volume in source lots.
+
+        The provider and units must remain attached to the complete snapshot;
+        this function never fills a missing amount from price times volume.
+        """
+        code6 = str(code).zfill(6)
+        if code6.startswith(self.SH_PREFIXES):
+            market = '1'
+        elif code6.startswith(self.SZ_PREFIXES):
+            market = '0'
+        else:
+            return None
+        params = {'secid': f'{market}.{code6}', 'fields1': 'f1,f2,f3,f4,f5,f6',
+                  'fields2': 'f51,f52,f53,f54,f55,f56,f57', 'klt': '101', 'fqt': '0',
+                  'beg': start_date.replace('-', ''), 'end': end_date.replace('-', '')}
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get('https://push2his.eastmoney.com/api/qt/stock/kline/get',
+                                       params=params, timeout=10)
+                response.raise_for_status()
+                data = response.json().get('data') or {}
+            rows = []
+            for line in data.get('klines') or []:
+                fields = line.split(',')
+                if len(fields) != 7:
+                    raise ValueError('东方财富日线字段不符合预期')
+                rows.append((fields[0], *[float(x) for x in fields[1:]]))
+            if not rows:
+                return None
+            frame = pd.DataFrame(rows, columns=['date', 'open', 'close', 'high', 'low', 'volume', 'amount'])
+            frame['date'] = pd.to_datetime(frame['date'], errors='raise')
+            return frame.sort_values('date').reset_index(drop=True)
+        except Exception as exc:
+            logger.warning('东方财富原始日线失败 %s: %s', code6, str(exc)[:100])
+            return None
+
     # ========== 1. A股代码列表（本地缓存加速） ==========
 
     def _get_all_codes(self) -> list:
@@ -669,10 +714,27 @@ class DataEngine:
         if self._all_codes is not None:
             return self._all_codes
 
+        # Prefer the separately observed, short-lived same-day universe when
+        # available. Legacy cache remains a fallback and retains its stale flag.
+        try:
+            from core.trading_calendar import beijing_now
+            from core.v5_universe_cache import read_universe
+            path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'universe_v5.db')
+            observed = read_universe(path, as_of=beijing_now())
+            if observed:
+                self._all_codes = observed['codes']
+                self._universe_stale = False
+                self._universe_provenance = observed
+                self._update_source_status('akshare_codes', True)
+                return self._all_codes
+        except Exception as exc:
+            logger.warning('V5 股票池快照不可用: %s', str(exc)[:100])
+
         # 从本地缓存读取
         cached = self._read_codes_cache()
         if cached:
             self._all_codes = cached
+            self._universe_stale = False
             self._update_source_status('akshare_codes', True)
             return cached
 
@@ -689,6 +751,7 @@ class DataEngine:
                         and (code.startswith(self.SH_PREFIXES) or code.startswith(self.SZ_PREFIXES))):
                         codes.append(code)
                 self._all_codes = codes
+                self._universe_stale = False
                 self._write_codes_cache(codes)
                 self._update_source_status('akshare_codes', True)
                 logger.info(f"A股代码列表: {len(codes)} 只")
@@ -706,6 +769,7 @@ class DataEngine:
         if cached:
             logger.warning("使用过期的代码列表缓存（远程获取失败）")
             self._all_codes = cached
+            self._universe_stale = True
             return cached
         return []
 
@@ -1062,6 +1126,7 @@ class DataEngine:
             return pd.DataFrame()
 
         results = []
+        from core.trading_calendar import beijing_now
         # 性能（2026-09-06）：批大小 200 → 400。实测腾讯单请求 400 只与 200 只
         # 耗时相同（~0.28s），批次间 0.1s 节流次数由 26 次降为 13 次，
         # 每次全市场拉取省约 4s（端到端实测 sleep 占 8.1s → ~4s）
@@ -1077,6 +1142,8 @@ class DataEngine:
                 try:
                     r = _session.get(f"http://qt.gtimg.cn/q={','.join(t_codes)}", timeout=15)
                     r.encoding = 'gbk'
+                    received_at = beijing_now().isoformat()
+                    batch_results = []
                     for line in r.text.strip().split('\n'):
                         if '~' not in line:
                             continue
@@ -1088,8 +1155,17 @@ class DataEngine:
                         if price <= 0:
                             continue
                         pre_close = self._safe_float(fields[4])
-                        results.append({
+                        batch_results.append({
                             'code': code6, 'name': fields[1], 'price': price,
+                            # 腾讯行情字段 30 为源行情时间（北京时间）；保留原值，
+                            # 下游必须验证，不能用接收时间冒充行情时间。
+                            'quote_time': fields[30],
+                            'quote_received_at': received_at,
+                            # 保留源始盘口数量；单位尚未独立验证，禁止直接视为股数。
+                            'bid1_price': self._safe_float_opt(fields[9]),
+                            'bid1_qty_raw': self._safe_float_opt(fields[10]),
+                            'ask1_price': self._safe_float_opt(fields[19]),
+                            'ask1_qty_raw': self._safe_float_opt(fields[20]),
                             # 2026-09-22 修复（缺陷排查 P2-3 · 契约 B）：
                             # `pre_close` 缺失/为 0 时原实现回落到 0.0，把"涨幅未知"
                             # 伪装成"零涨幅"→ 涨停硬过滤（risk_filter 的
@@ -1110,10 +1186,8 @@ class DataEngine:
                             # 2026-09-22 修复（P1-14 · 契约 B）：换手率缺失 → None，
                             # 不再伪装成 0.0（消费端已按"非有限→缺失"加固）。
                             'turnover': self._safe_float_opt(fields[38]),
-                            # 腾讯 fields[49] 量比（无量纲）。此前漏解析导致
-                            # volume_ratio 恒 1.0 → volume_price 恒 52.5 零区分度。
-                            # 无效值回退 1.0（保持旧行为），避免数据未就绪时误压低分。
-                            'volume_ratio': self._safe_float(fields[49]) if len(fields) > 49 and self._safe_float(fields[49]) > 0 else 1.0,
+                            # Missing volume ratio is unknown, not a measured 1.0.
+                            'volume_ratio': self._positive_float_opt(fields[49]) if len(fields) > 49 else None,
                             # 2026-09-22 修复（P1-14 · 契约 B）：PE/PB 缺失 → None
                             # （与 total_market_cap 同口径）。负值属业务语义
                             # （PE<0 亏损股 / PB<0），不是缺失，原样保留。
@@ -1127,7 +1201,8 @@ class DataEngine:
                             'total_market_cap': self._safe_float(fields[45]) * 1e8 if len(fields) > 45 and self._safe_float(fields[45]) > 0 else None,
                             'circulating_market_cap': self._safe_float(fields[44]) * 1e8 if len(fields) > 44 and self._safe_float(fields[44]) > 0 else None,
                         })
-                    break  # 成功则跳出重试循环
+                    results.extend(batch_results)
+                    break  # 仅完整解析成功后合并，避免失败重试产生重复股票
                 except Exception as e:
                     if attempt == 0:
                         logger.warning(f"腾讯批次{i}失败(将重试): {str(e)[:60]}")
@@ -1141,6 +1216,14 @@ class DataEngine:
         if not results:
             return pd.DataFrame()
         df = pd.DataFrame(results)
+        df.attrs['expected_codes'] = total
+        df.attrs['universe_stale'] = getattr(self, '_universe_stale', None)
+        provenance = getattr(self, '_universe_provenance', None)
+        if provenance:
+            df.attrs['universe_snapshot_id'] = provenance['snapshot_id']
+            df.attrs['universe_observed_at'] = provenance['observed_at'].isoformat()
+            df.attrs['universe_source'] = provenance['source']
+        df.attrs['universe_description'] = '沪深候选范围；不含北交所，ST/退市按当前名称过滤'
         self.cache[cache_key] = df
         # 性能（2026-09-06）：模块级共享。短线与长线策略各自持有独立
         # DataEngine 实例，实例内 TTL 缓存不共享 → 同一分钟内全市场 5213 只
@@ -1153,8 +1236,23 @@ class DataEngine:
 
     # ========== 3. 个股K线（mootdx → Sina → baostock 三源回退） ==========
 
+    @staticmethod
+    def _required_kline_date(end_date):
+        """Latest completed market day required for an unadjusted daily series."""
+        from core.trading_calendar import beijing_now, last_trading_day_readonly, is_trading_day_readonly
+        now = beijing_now()
+        requested = min(pd.Timestamp(end_date).date(), now.date())
+        # A same-day daily bar is incomplete before the close.  Intraday data
+        # must come from a separately timestamped quote, not a completed bar.
+        if requested == now.date() and now.hour < 15:
+            requested -= timedelta(days=1)
+        if is_trading_day_readonly(requested) is None:
+            return None
+        return last_trading_day_readonly(requested)
+
     def get_kline(self, code: str, start_date: str = None,
-                  end_date: str = None, adjust: str = 'none') -> pd.DataFrame:
+                  end_date: str = None, adjust: str = 'none',
+                  require_provenance: bool = False) -> pd.DataFrame:
         """
         个股历史K线（含本地缓存）
 
@@ -1187,15 +1285,85 @@ class DataEngine:
 
         # 复权路径：qfq/hfq 绕开 raw 缓存，直接 baostock（mootdx/新浪无复权参数）
         if adjust in ('qfq', 'hfq'):
+            if require_provenance:
+                raise ValueError('正式路径仅接受可核验的不复权行情')
             return self._fetch_kline_baostock(code, start_date, end_date,
                                               adjustflag='2' if adjust == 'qfq' else '1',
                                               use_cache=False)
+
+        required = self._required_kline_date(end_date)
+        if required is None:
+            logger.warning('交易日历不可用，无法验证 %s 日线新鲜度', code)
+            return pd.DataFrame()
+
+        # The cache and the upstream APIs can contain an unfinished daily bar.
+        # Never let it enter indicators or get written back as a completed bar.
+        end_date = min(pd.Timestamp(end_date).date(), required).isoformat()
+
+        def fresh(frame):
+            if frame is None or frame.empty or 'date' not in frame:
+                return False
+            dates = pd.to_datetime(frame['date'], errors='coerce').dropna()
+            return not dates.empty and required in set(dates.dt.date)
+
+        def verified(frame):
+            if not fresh(frame):
+                return False
+            if not require_provenance:
+                return True
+            columns = ['open', 'high', 'low', 'close', 'volume']
+            if not set(columns) <= set(frame.columns):
+                return False
+            values = frame[columns].apply(pd.to_numeric, errors='coerce')
+            if values.isna().any().any() or not np.isfinite(values.to_numpy()).all():
+                return False
+            return bool((values[['open', 'high', 'low', 'close']] > 0).all().all() and
+                        (values['volume'] >= 0).all() and
+                        (values['high'] >= values[['open', 'close', 'low']].max(axis=1)).all() and
+                        (values['low'] <= values[['open', 'close', 'high']].min(axis=1)).all() and
+                        not pd.to_datetime(frame['date']).duplicated().any())
+
+        def annotate(frame, source):
+            from core.trading_calendar import beijing_now
+            from core.v5_kline_cache import append_snapshot
+            observed = beijing_now()
+            snapshot_id = append_snapshot(self._v5_kline_cache_path, code, frame,
+                                          source=source, retrieved_at=observed,
+                                          required_date=required)
+            frame.attrs['v5_provenance'] = {'source': source,
+                'retrieved_at': observed.isoformat(), 'adjustment': 'none',
+                'required_date': required.isoformat(), 'snapshot_id': snapshot_id,
+                'volume_unit': 'lots_100_shares' if source == 'eastmoney' else 'source_native_unknown',
+                'amount_unit': 'CNY' if source == 'eastmoney' else 'source_native_unknown'}
+            return frame
+
+        def bounded(frame):
+            if frame is None or frame.empty or 'date' not in frame:
+                return frame
+            dates = pd.to_datetime(frame['date'], errors='coerce')
+            return frame.loc[(dates >= pd.Timestamp(start_date)) &
+                             (dates <= pd.Timestamp(end_date))].copy()
+
+        if require_provenance:
+            from core.trading_calendar import beijing_now
+            from core.v5_kline_cache import read_snapshot
+            try:
+                v5_cached = read_snapshot(self._v5_kline_cache_path, code, as_of=beijing_now(),
+                                          required_date=required, start_date=start_date, source='eastmoney')
+                if verified(v5_cached) and len(v5_cached) >= 20:
+                    return self._calc_kline_indicators(v5_cached)
+            except (OSError, ValueError, sqlite3.Error) as e:
+                logger.warning('V5 日线快照读取失败 %s: %s', code, e)
 
         # 1. 先读缓存
         # 注意：检测"整体连续性"需往前多拉一段（缺口可能落在窗口起点附近/之外）。
         # 查询范围 = [start_date - 60 天, end_date]，检测完整缓存断档，再裁切回原窗口。
         _probe_start = (pd.Timestamp(start_date) - pd.Timedelta(days=60)).strftime('%Y-%m-%d')
-        cached = self._get_kline_from_cache(code, _probe_start, end_date)
+        # 历史缓存没有来源/复权标记，不能提升为可验证数据。
+        cached = None if require_provenance else self._get_kline_from_cache(code, _probe_start, end_date)
+        if cached is not None and not cached.empty and not fresh(cached):
+            logger.warning('K线缓存过期 %s，要求覆盖 %s', code, required)
+            cached = None
         if cached is not None and not cached.empty:
             # 缓存残缺检测：完整缓存内相邻交易日间隔 > 8 个工作日 → 视为残缺
             # （缺口），fall through 到 mootdx 补抓。这比行数比例更准：
@@ -1238,47 +1406,64 @@ class DataEngine:
                     return self._ensure_kline_indicators(window)
 
         # 2. mootdx (TCP 通达信，最快，永不封IP)
-        df = self._fetch_kline_mootdx(code, start_date, end_date)
-        if df is not None and not df.empty:
-            self._save_kline_to_cache(code, df)
+        if require_provenance:
+            df = bounded(self._fetch_kline_eastmoney_raw(code, start_date, end_date))
+            if verified(df):
+                return annotate(self._calc_kline_indicators(df), 'eastmoney')
+        df = bounded(self._fetch_kline_mootdx(code, start_date, end_date))
+        if verified(df):
+            if not require_provenance:
+                self._save_kline_to_cache(code, df)
             self._update_source_status('mootdx_kline', True)
             # 计算技术指标
             df = self._calc_kline_indicators(df)
-            return df
+            return annotate(df, 'mootdx') if require_provenance else df
 
         # 3. 新浪K线（HTTP，快）
-        df = self._fetch_kline_sina(code, start_date, end_date)
-        if df is not None and not df.empty:
-            self._save_kline_to_cache(code, df)
-            return self._calc_kline_indicators(df)
+        df = bounded(self._fetch_kline_sina(code, start_date, end_date))
+        if verified(df):
+            if not require_provenance:
+                self._save_kline_to_cache(code, df)
+            df = self._calc_kline_indicators(df)
+            return annotate(df, 'sina') if require_provenance else df
 
         # 4. 降级：baostock（慢，~8s）
-        return self._fetch_kline_baostock(code, start_date, end_date,
-                                          adjustflag='1', use_cache=True)
+        df = bounded(self._fetch_kline_baostock(code, start_date, end_date,
+                                                adjustflag='3', use_cache=False))
+        if verified(df):
+            if not require_provenance:
+                self._save_kline_to_cache(code, df)
+            return annotate(df, 'baostock') if require_provenance else df
+        logger.warning('K线无新鲜数据 %s，要求覆盖 %s', code, required)
+        return pd.DataFrame()
 
     def _fetch_kline_baostock(self, code: str, start_date: str, end_date: str,
                               adjustflag: str = '1', use_cache: bool = False) -> pd.DataFrame:
         """baostock 日K线拉取（2026-08-13 抽出复权专用路径）
 
         adjustflag: '1'=后复权 '2'=前复权 '3'=不复权
-        use_cache: True=写回 raw 缓存（仅旧降级路径 adjustflag='1' 用，raw 口径）；
+        use_cache: True=写回 raw 缓存（仅限 adjustflag='3' 不复权）；
                    False（默认）=不读不写缓存（qfq/hfq 专用，避免污染 raw 缓存口径；
                    ⚠️ 缓存表无复权列，任何复权价写缓存都会污染口径）
         """
+        if use_cache and adjustflag != '3':
+            raise ValueError('复权行情不能写入未标记复权类型的原始行情缓存')
         code6 = str(code).zfill(6)
         bs_code = f"sh.{code6}" if code6.startswith(self.SH_PREFIXES) else f"sz.{code6}"
 
+        logged_in = False
         try:
             import baostock as bs
-            bs.login()
+            from core.baostock_rows import read_complete_rows
+            login = bs.login()
+            if login.error_code != '0':
+                raise RuntimeError(f'BaoStock 登录失败：{login.error_msg}')
+            logged_in = True
             rs = bs.query_history_k_data_plus(
                 bs_code, 'date,open,high,low,close,volume,amount',
                 start_date=start_date, end_date=end_date,
                 frequency='d', adjustflag=adjustflag)
-            data = []
-            while (rs.error_code == '0') and rs.next():
-                data.append(rs.get_row_data())
-            bs.logout()
+            data = read_complete_rows(rs)
 
             if data:
                 df = pd.DataFrame(data, columns=['date', 'open', 'high', 'low',
@@ -1293,10 +1478,13 @@ class DataEngine:
                 return self._calc_kline_indicators(df)
         except Exception as e:
             logger.warning(f"baostock K线失败 {code}: {str(e)[:60]}")
-            try:
-                bs.logout()
-            except Exception:
-                logger.warning("baostock logout 失败（可能未登录）")
+            self._update_source_status('baostock_kline', False, str(e))
+        finally:
+            if logged_in:
+                try:
+                    bs.logout()
+                except Exception:
+                    logger.warning('baostock logout 失败')
         return pd.DataFrame()
 
     def _calc_kline_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -2805,3 +2993,8 @@ class DataEngine:
         if not math.isfinite(f):
             return None
         return f
+
+    @staticmethod
+    def _positive_float_opt(val):
+        value = DataEngine._safe_float_opt(val)
+        return value if value is not None and value > 0 else None

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -104,14 +105,18 @@ class TestPostmortem(unittest.TestCase):
         cmd_add(mk_args(db=self.db, code='300001', prediction='up'))
         cmd_add(mk_args(db=self.db, code='300002', prediction='up', rank=2))
         cmd_backfill(mk_args(db=self.db, kline_db=self.kline_db))
-        rc = cmd_stats(mk_args(db=self.db, days=7))
+        with patch('scripts.postmortem.datetime') as clock:
+            clock.now.return_value = datetime(2026, 9, 22)
+            rc = cmd_stats(mk_args(db=self.db, days=7))
         self.assertEqual(rc, 1, '命中率 50% 应触发熔断退出码')
 
     def test_stats_pass_when_informational(self):
         cmd_add(mk_args(db=self.db, code='300001', prediction='up'))
         cmd_add(mk_args(db=self.db, code='300002', prediction='down', rank=2))
         cmd_backfill(mk_args(db=self.db, kline_db=self.kline_db))
-        rc = cmd_stats(mk_args(db=self.db, days=7))
+        with patch('scripts.postmortem.datetime') as clock:
+            clock.now.return_value = datetime(2026, 9, 22)
+            rc = cmd_stats(mk_args(db=self.db, days=7))
         self.assertEqual(rc, 0, '命中率 100% 不熔断')
 
     # ── similar ──

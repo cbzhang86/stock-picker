@@ -16,9 +16,11 @@
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import math
+import sqlite3
 import sys
 import os
 
@@ -39,6 +41,8 @@ from strategies.short_term import ShortTermStrategy
 from strategies.long_term import LongTermStrategy
 from reports.daily_report import DailyReportGenerator
 from reports.market_briefing import generate_market_briefing
+from reports.short_reference import short_reference_briefing
+from reports.short_delivery import CHILD_RESULT_PREFIX
 from feedback.tracker import PredictionTracker
 from feedback.optimizer import WeightsOptimizer
 from feedback.data_collector import FactorDataCollector
@@ -149,7 +153,8 @@ def _shadow_rows_from(recommendations: list) -> list:
     return []
 
 
-def run_short_term(config: dict, allow_non_trading_day: bool = False) -> list:
+def run_short_term(config: dict, allow_non_trading_day: bool = False,
+                   defer_recording: bool = False) -> list:
     """运行短线尾盘策略"""
     short_cfg = config.get('short_term', {})
     strategy = ShortTermStrategy(short_cfg)
@@ -159,8 +164,10 @@ def run_short_term(config: dict, allow_non_trading_day: bool = False) -> list:
     except Exception:
         pass
     recommendations = strategy.run()
-    from datetime import date
-    today = date.today().isoformat()
+    if defer_recording and recommendations:
+        recommendations[0]['_reference_quotes'] = getattr(strategy, '_last_quote_snapshot', None)
+    from core.trading_calendar import beijing_now
+    today = beijing_now().date().isoformat()
 
     # 非交易日守卫（2026-09-17 修复：改为默认开启）。
     # 原默认关闭（--skip-non-trading-day），手工直跑会污染 predictions 库
@@ -169,16 +176,18 @@ def run_short_term(config: dict, allow_non_trading_day: bool = False) -> list:
     guard_skip = False
     if not allow_non_trading_day:
         try:
-            from core.trading_calendar import is_trading_day
+            from core.trading_calendar import is_trading_day_readonly as is_trading_day
             _td = is_trading_day(today)
             if _td is False:
                 logger.warning(f"{today} 为非交易日（非交易日守卫默认开启）→ "
                                f"报告照常生成，但不写入 predictions/factor 采集")
                 guard_skip = True
             elif _td is None:
-                logger.warning("交易日历不可用 → 无法执行非交易日守卫，按交易日继续")
+                logger.warning("交易日历不可用 → 停止正式写入")
+                guard_skip = True
         except Exception as e:
-            logger.warning(f"非交易日守卫执行失败（按交易日继续）: {e}")
+            logger.warning(f"非交易日守卫执行失败（停止正式写入）: {e}")
+            guard_skip = True
 
     # 数据链路修复（2026-09-07 回访审查#1/#7）：因子采集（热点/龙虎榜为
     # 市场级数据，与是否 skip/防重无关）提前到所有 return 之前——
@@ -273,50 +282,42 @@ def run_short_term(config: dict, allow_non_trading_day: bool = False) -> list:
                             or recommendations[0].get('no_qualified')):
         return recommendations
 
-    # 记录推荐
-    tracker = PredictionTracker()
+    if recommendations:
+        from core.data_quality_monitor import DataQualityMonitor
+        from core.trading_calendar import beijing_now
+        reason = DataQualityMonitor.recommendation_freshness_reason(recommendations, beijing_now())
+        if reason:
+            logger.warning('正式推荐落库前停推: %s', reason)
+            return [{'skip_reason': '数据时效熔断：' + reason,
+                     'data_source_status': strategy.data_engine.get_data_source_summary()}]
 
-    # 非交易日守卫已在函数顶部统一判定（guard_skip），此处不再重复。
-
-    # 批次级防重：当日已有推荐则跳过整批写入
-    # （防止 study-a 等二次运行污染 predictions 表，保证每日只有 14:45 正式 cron 的推荐落库）
-    if tracker.has_predictions(today, 'short'):
-        logger.info(f"防重: {today} mode=short 已有推荐记录，跳过写入")
+    if guard_skip or defer_recording:
         return recommendations
-
-    if guard_skip:
-        return recommendations
-
-    # 2026-09-22 修复（缺陷排查 P2-24/契约 A）：
-    #   · `rec.get('code', '')` 的默认值只在键缺失时生效 —— 值为 None 时返回 None，
-    #     落库成 NULL；而唯一索引 `(date,code,mode)` 对 NULL 不去重 → 可重复插入空行。
-    #   · 逐条写入的条数若与入参不一致（中途异常/去重），原实现无任何校验，
-    #     批次级防重又只看"当日是否有任意一行"→ 当日推荐集残缺且不可自愈。
-    _written = 0
-    for rec in recommendations:
-        _code = str(rec.get('code') or '').strip()
-        if not _code:
-            logger.warning("推荐条目缺少 code，跳过落库（避免 NULL 行污染统计）")
-            continue
-        _ok = tracker.log_prediction(
-            date=today,
-            code=_code.zfill(6),
-            name=rec.get('name', ''),
-            mode='short',
-            score=rec.get('score', 0),
-            rating=rec.get('rating', ''),
-            buy_price=rec.get('price', 0),
-            model_version='v1',
-            factor_scores=rec.get('breakdown', {})
-        )
-        if _ok is not None:
-            _written += 1
-    if _written != len(recommendations):
-        logger.warning(
-            f"落库条数 {_written} != 推荐条数 {len(recommendations)}"
-            f"（差额为去重命中/缺 code 条目）→ 当日推荐集可能残缺，请人工核对")
-
+    # Direct callers receive candidates only. Formal recording requires the
+    # main publication path, which commits the report outbox with the batch.
+    logger.info('直接调用仅返回候选，正式发布须经报告事务入口')
     return recommendations
+
+
+def _record_short_predictions(recommendations: list, today: str, *, report_text=None, briefing_text=None) -> bool:
+    """记录通过最终时效检查的正式推荐。"""
+    tracker = PredictionTracker()
+    written = tracker.log_short_batch(today, recommendations, report_text=report_text,
+                                      briefing_text=briefing_text, validate_at_commit=True)
+    if not written:
+        logger.info('当日已有正式推荐或批次为空，未重复写入')
+    return bool(written)
+
+
+def _post_commit_release_reason(recommendations, committed_day, now):
+    """Recheck before displaying an already committed short recommendation."""
+    from core.data_quality_monitor import DataQualityMonitor
+    from core.trading_calendar import is_trading_day_readonly
+    if now.date().isoformat() != committed_day or is_trading_day_readonly(now.date()) is not True:
+        return '提交后交易日不可验证'
+    if not _short_formal_window(now):
+        return '提交后已不在尾盘推荐时段'
+    return DataQualityMonitor.recommendation_freshness_reason(recommendations, now)
 
 
 def run_long_term(config: dict) -> list:
@@ -408,11 +409,16 @@ def show_status(config: dict):
 
     print("\n=== 模型状态 ===")
     print(f"\n📈 短线策略（近30天）")
-    print(f"  总记录: {accuracy.get('total_records', 0)}")
-    print(f"  胜率(T+1): {accuracy.get('win_rate_t1', 0):.1f}%")
-    print(f"  平均收益(T+1): {accuracy.get('avg_return_t1', 0):+.2f}%")
-    print(f"  胜率(T+5): {accuracy.get('win_rate_t5', 0):.1f}%")
-    print(f"  平均收益(T+5): {accuracy.get('avg_return_t5', 0):+.2f}%")
+    print("  注意：以下是历史追踪代理收益，非尾盘实际成交后的净收益。")
+    for horizon in ('t1', 't5'):
+        count = accuracy.get(f'total_{horizon}', 0)
+        label = 'T+1' if horizon == 't1' else 'T+5'
+        print(f"  {label} 已成熟样本: {count}")
+        if count:
+            print(f"  {label} 代理胜率: {accuracy.get(f'win_rate_{horizon}', 0):.1f}%")
+            print(f"  {label} 平均代理收益: {accuracy.get(f'avg_return_{horizon}', 0):+.2f}%")
+        else:
+            print(f"  {label} 代理胜率和收益: 暂无数据")
 
     print(f"\n📊 长线策略（近30天）")
     print(f"  总记录: {accuracy_long.get('total_records', 0)}")
@@ -446,13 +452,13 @@ def show_status(config: dict):
                         streak += 1
                     else:
                         break
-                print(f"\n📉 绩效趋势（最近 {len(rows)} 个有结果交易日，按日期倒序）")
-                print(f"  {'日期':<12}{'均收益':>8}{'胜率':>8}{'票数':>5}")
+                print(f"\n📉 历史代理收益趋势（最近 {len(rows)} 个有结果交易日，按日期倒序）")
+                print(f"  {'日期':<12}{'代理均收益':>8}{'代理胜率':>8}{'票数':>5}")
                 for d, r, w, n in rows:
                     arrow = '↑' if r > 0 else ('↓' if r < 0 else '—')
                     print(f"  {d:<12}{r:>+7.2f}%{arrow} {w}/{n:<4}")
-                print(f"  合计: 20日复合收益 {(cum-1)*100:+.2f}% | "
-                      f"胜率 {sum(w for _,r,w,n in rows)/max(sum(n for _,r,w,n in rows),1)*100:.0f}% | "
+                print(f"  合计: {len(rows)}日代理复合收益 {(cum-1)*100:+.2f}% | "
+                      f"代理胜率 {sum(w for _,r,w,n in rows)/max(sum(n for _,r,w,n in rows),1)*100:.0f}% | "
                       f"当前连亏 {streak} 天")
             else:
                 print("\n📉 绩效趋势: 暂无已回填的 T+1 结果")
@@ -487,6 +493,50 @@ def show_status(config: dict):
         print(f"\n📋 暂无推荐记录")
 
 
+def _short_briefing(recommendations):
+    """Render the already computed short result without fetching more data."""
+    if not recommendations:
+        return '本次无达标短线推荐。\n'
+    first = recommendations[0]
+    if first.get('skip_reason'):
+        return f"本次无正式短线推荐。{first['skip_reason']}\n"
+    if first.get('no_qualified') or not first.get('code'):
+        return '本次无达标短线推荐。\n'
+    lines = ['短线尾盘推荐', '供人工决定是否买入，目标在下一交易日按纪律卖出。']
+    for name, status in (first.get('data_source_status') or {}).items():
+        label = status.get('label', name)
+        if not status.get('available', True):
+            lines.append(f'数据源不可用：{label}')
+        elif status.get('degraded'):
+            lines.append(f'数据源已降级：{label}')
+    for rec in recommendations:
+        lines.append(f"{rec['code']} {rec.get('name', '')} | 观察价 {rec.get('price', '未知')} | "
+                     f"评分 {rec.get('score', '未知')}")
+    return '\n'.join(lines) + '\n'
+
+
+def _short_formal_window(now):
+    return now.hour == 14 and 45 <= now.minute < 57
+
+
+def _save_report_pair(generator, recommendations, mode, attempt_id, report_text, briefing_text):
+    path = generator.save_report(recommendations, mode, attempt_id=attempt_id, report_text=report_text)
+    briefing_path = os.path.splitext(path)[0] + '_briefing.md'
+    with open(briefing_path, 'x', encoding='utf-8', newline='') as stream:
+        stream.write(briefing_text)
+    return path, briefing_path
+
+
+def _emit_short_result(status, now, *, report_path=None, briefing_path=None, briefing_text=None, quote_cutoff=None):
+    result = {'version': 1, 'status': status, 'date': now.date().isoformat(),
+              'completed_at_beijing': now.isoformat(), 'quote_cutoff': quote_cutoff,
+              'report_path': os.path.abspath(report_path) if report_path else None,
+              'briefing_path': os.path.abspath(briefing_path) if briefing_path else None,
+              'briefing_sha256': hashlib.sha256(briefing_text.encode('utf-8')).hexdigest()
+              if briefing_text is not None else None}
+    print(CHILD_RESULT_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description='A股智能选股系统')
     parser.add_argument('--mode', choices=['short', 'long'], default='short',
@@ -509,89 +559,213 @@ def main():
         show_status(config)
         return
 
-    # 1. 运行策略（先跑：14:45 cron 触发后尽快出推荐，避免回填拖延贴近收盘）
+    from core.trading_calendar import beijing_now
+    reference_text = None
     if args.mode == 'short':
-        recommendations = run_short_term(config,
-                                         allow_non_trading_day=getattr(args, 'allow_non_trading_day', False))
+        now = beijing_now()
+        if _short_formal_window(now):
+            recommendations = run_short_term(config,
+                                             allow_non_trading_day=args.allow_non_trading_day,
+                                             defer_recording=True)
+            briefing_text = _short_briefing(recommendations)
+        else:
+            reason = '本次启动时间在正式尾盘窗口之外。'
+            quotes = None
+            try:
+                quotes = DataEngine().get_all_quotes()
+            except Exception as exc:
+                logger.warning('参考简报获取行情失败：%s', exc)
+            reference_text = short_reference_briefing(beijing_now(), reason, quotes=quotes)
+            recommendations = [{'skip_reason': reason}]
+            briefing_text = reference_text
     else:
         recommendations = run_long_term(config)
+        # 1.5 绩效漂移监控（2026-09-05 审查报告 P3-Q）：事后视角，不阻塞选股。
+        #     PSI 分布漂移检测：结果写 data/reports/drift_latest.json + 日志告警
+        #     2026-09-23（交接单 D7/D8）：结论**追加进简报尾部**（原为只写文件+日志，
+        #     简报里看不到）；与 run_context.regime.killswitch 并列展示 ——
+        #     kill-switch 管尾部风险（累计收益→降仓动作），drift 管分布漂移（PSI→告警）。
+        drift_result = None
+        try:
+            from core.drift_monitor import DriftMonitor
+            drift_result = DriftMonitor().check()
+            drift_path = DriftMonitor().save(drift_result)
+            if drift_result.get('verdict') == 'ALERT':
+                logger.warning(f"⚠️ 绩效漂移 ALERT: {drift_result.get('note')} "
+                               f"(详情: {drift_path})")
+            elif drift_result.get('verdict') == 'WATCH':
+                logger.info(f"绩效漂移 WATCH: {drift_result.get('note')}")
+            elif drift_result.get('verdict') == 'PENDING_BACKFILL':
+                logger.info(f"绩效漂移: 待回填 — {drift_result.get('note', '')[:80]}")
+            elif drift_result.get('verdict') in ('NO_SAMPLE', 'INSUFFICIENT'):
+                # D6：把"监控已冻结/结构性无样本"提到 warning —— 这两个状态说明
+                # 监控在最需要它的行情里失效，不能再按普通 info 淹没
+                logger.warning(f"绩效漂移监控未就绪（{drift_result.get('verdict')}）: "
+                               f"{drift_result.get('note', '')[:120]}")
+            else:
+                logger.info(f"绩效漂移: {drift_result.get('verdict')} - "
+                            f"{drift_result.get('note', '')[:60]}")
+        except Exception as e:
+            logger.warning(f"漂移监控失败(忽略): {e}")
 
-    # 1.5 绩效漂移监控（2026-09-05 审查报告 P3-Q）：事后视角，不阻塞选股。
-    #     PSI 分布漂移检测：结果写 data/reports/drift_latest.json + 日志告警
-    #     2026-09-23（交接单 D7/D8）：结论**追加进简报尾部**（原为只写文件+日志，
-    #     简报里看不到）；与 run_context.regime.killswitch 并列展示 ——
-    #     kill-switch 管尾部风险（累计收益→降仓动作），drift 管分布漂移（PSI→告警）。
-    drift_result = None
-    try:
-        from core.drift_monitor import DriftMonitor
-        drift_result = DriftMonitor().check()
-        drift_path = DriftMonitor().save(drift_result)
-        if drift_result.get('verdict') == 'ALERT':
-            logger.warning(f"⚠️ 绩效漂移 ALERT: {drift_result.get('note')} "
-                           f"(详情: {drift_path})")
-        elif drift_result.get('verdict') == 'WATCH':
-            logger.info(f"绩效漂移 WATCH: {drift_result.get('note')}")
-        elif drift_result.get('verdict') == 'PENDING_BACKFILL':
-            logger.info(f"绩效漂移: 待回填 — {drift_result.get('note', '')[:80]}")
-        elif drift_result.get('verdict') in ('NO_SAMPLE', 'INSUFFICIENT'):
-            # D6：把"监控已冻结/结构性无样本"提到 warning —— 这两个状态说明
-            # 监控在最需要它的行情里失效，不能再按普通 info 淹没
-            logger.warning(f"绩效漂移监控未就绪（{drift_result.get('verdict')}）: "
-                           f"{drift_result.get('note', '')[:120]}")
+        # 2. 生成每日市场简报（包含完整信息，不只是推荐列表）
+        # 2026-09-16 P1-1：把策略**运行期**的数据源快照透传给简报。
+        # 策略在 run() 结束时把 self.data_engine.get_data_source_summary() 挂到
+        # 每条推荐上（含 skip_reason / no_qualified 元信息条目），这里取首条即可；
+        # 简报据此在首屏渲染降级警示，替代原先恒为全绿的内部实例快照。
+        _runtime_src = (recommendations[0].get('data_source_status')
+                        if recommendations else None)
+        # 2026-09-22 修复（第二轮回归 P2-2 · P1-12 接线补全）：长线模式下
+        # `recommendations` 就是 run_long_term 的结果，直接透传给简报，
+        # 避免简报内联再跑一遍长线全流程（重复网络/配额消耗 + 口径可能不一致）。
+        briefing_text = generate_market_briefing(recommendations, mode=args.mode,
+                                                source_status=_runtime_src,
+                                                long_recs=recommendations)
+
+        # 2.5 数据质量巡检（T5，2026-09-06 第一梯队）：结果追加到简报尾部，
+        # 异常同时打 WARNING 日志。只读巡检，不改变简报既有内容。
+        # 注意：这里用独立 DataEngine——模块级行情缓存（分钟键）会命中刚才
+        # 选股拉取的同一份快照，几乎零成本。
+        try:
+            from core.data_quality_monitor import DataQualityMonitor, format_quality_line
+            dq = DataQualityMonitor().check_quotes(DataEngine().get_all_quotes())
+            briefing_text = briefing_text.rstrip('\n') + '\n' + format_quality_line(dq) + '\n'
+        except Exception as e:
+            logger.warning(f"数据质量巡检失败(忽略): {e}")
+
+        # 2.6 绩效漂移状态（2026-09-23 交接单 D7）：原结论只进日志/JSON，简报里没有。
+        #     仅在非 OK 时追加（OK 时避免噪声；ALERT/WATCH/未就绪都需要可见）。
+        try:
+            if drift_result and drift_result.get('verdict') not in (None, 'OK'):
+                _dv = drift_result.get('verdict')
+                _icon = {'ALERT': '🔴', 'WATCH': '🟡'}.get(_dv, '⚪')
+                briefing_text = briefing_text.rstrip('\n') + '\n' + (
+                    f"{_icon} 绩效漂移: {_dv} — {drift_result.get('note', '')[:160]}\n")
+        except Exception as e:
+            logger.warning(f"简报追加漂移状态失败(忽略): {e}")
+
+    # 报告生成可能再次耗时；只有在最终输出时仍处于有效窗口才展示代码。
+    # 日志和历史报告属于审计证据：重复运行不能覆盖当日结果。
+    report_date = beijing_now().strftime('%Y%m%d')
+    report_base = os.path.join('data', 'reports', f'{args.mode}_{report_date}')
+    prepared_report = None
+    original_short_rows = recommendations if args.mode == 'short' else []
+
+    def short_reference(reason, now):
+        first = original_short_rows[0] if original_short_rows else {}
+        candidates = [row for row in original_short_rows if row.get('code') and not row.get('shadow')]
+        return short_reference_briefing(now, reason, quotes=first.get('_reference_quotes'), candidates=candidates)
+
+    if (args.mode == 'short' and reference_text is None and not _short_formal_window(beijing_now())
+            and not any(row.get('code') for row in original_short_rows)):
+        reason = (original_short_rows[0].get('skip_reason') if original_short_rows else None) or '已离开正式尾盘窗口。'
+        reference_text = briefing_text = short_reference(reason, beijing_now())
+        recommendations = [{'skip_reason': reason}]
+    if args.mode == 'short' and recommendations and recommendations[0].get('code'):
+        from core.data_quality_monitor import DataQualityMonitor
+        from core.trading_calendar import beijing_now
+        now = beijing_now()
+        reason = DataQualityMonitor.recommendation_freshness_reason(recommendations, now)
+        if reason:
+            logger.warning('报告输出前停推: %s', reason)
+            recommendations = [{'skip_reason': '数据时效熔断：' + reason}]
+            reference_text = briefing_text = short_reference(reason, now)
+        elif not _short_formal_window(now):
+            recommendations = [{'skip_reason': '非尾盘模型验证时段，本次仅记录运行状态'}]
+            reference_text = briefing_text = short_reference('已离开正式尾盘窗口。', now)
         else:
-            logger.info(f"绩效漂移: {drift_result.get('verdict')} - "
-                        f"{drift_result.get('note', '')[:60]}")
-    except Exception as e:
-        logger.warning(f"漂移监控失败(忽略): {e}")
+            if os.path.exists(report_base + '.md') or os.path.exists(report_base + '_briefing.md'):
+                logger.error('当日报告已存在，本次不覆盖或重复发布')
+                _emit_short_result('no_new_report', beijing_now())
+                return
+            cutoff = recommendations[0]['quote_cutoff']
+            universe = recommendations[0].get('universe_description', '未记录')
+            universe_id = recommendations[0].get('universe_snapshot_id') or '旧名单来源未完整记录'
+            universe_at = recommendations[0].get('universe_observed_at') or '未知'
+            ask_lines = '；'.join(f"{r.get('code')} 卖一 {r.get('ask1_price', '未知')}（接收 {r.get('quote_received_at', '未知')}）"
+                                 for r in recommendations)
+            briefing_text = (f'行情截止（北京时间）：{cutoff}；报告生成：{now:%Y-%m-%d %H:%M:%S}\n'
+                             f'股票池范围：{universe}；快照：{universe_id}；采集完成：{universe_at}\n'
+                             f'卖一观察：{ask_lines}（快照不保证成交，盘口数量单位待核验）\n'
+                             + briefing_text)
+            from core.trading_calendar import is_trading_day_readonly as is_trading_day
+            if is_trading_day(now.date()) is True:
+                from reports.backtest_report import generate_daily_report
+                prepared_report = generate_daily_report(recommendations, args.mode)
+                # Rendering may be slow; validate again immediately before the
+                # durable batch commit, not only before rendering starts.
+                publish_time = beijing_now()
+                publish_reason = _post_commit_release_reason(recommendations, now.date().isoformat(), publish_time)
+                if publish_reason:
+                    recommendations = [{'skip_reason': '数据时效熔断：' + publish_reason}]
+                    reference_text = briefing_text = short_reference(publish_reason, publish_time)
+                    prepared_report = None
+                else:
+                    try:
+                        written = _record_short_predictions(recommendations, publish_time.date().isoformat(),
+                                                            report_text=prepared_report, briefing_text=briefing_text)
+                    except (ValueError, sqlite3.Error) as exc:
+                        logger.warning('正式推荐未能写入，改出参考简报：%s', exc)
+                        reason = '正式推荐写入未通过时点或数据库检查。'
+                    else:
+                        reason = None if written else '已有正式推荐记录，本次为补充参考。'
+                    if reason:
+                        recommendations = [{'skip_reason': reason}]
+                        reference_text = briefing_text = short_reference(reason, beijing_now())
+                        prepared_report = None
+            else:
+                recommendations = [{'skip_reason': '交易日无法确认或非交易日'}]
+                reference_text = briefing_text = short_reference(recommendations[0]['skip_reason'], now)
 
-    # 2. 生成每日市场简报（包含完整信息，不只是推荐列表）
-    # 2026-09-16 P1-1：把策略**运行期**的数据源快照透传给简报。
-    # 策略在 run() 结束时把 self.data_engine.get_data_source_summary() 挂到
-    # 每条推荐上（含 skip_reason / no_qualified 元信息条目），这里取首条即可；
-    # 简报据此在首屏渲染降级警示，替代原先恒为全绿的内部实例快照。
-    _runtime_src = (recommendations[0].get('data_source_status')
-                    if recommendations else None)
-    # 2026-09-22 修复（第二轮回归 P2-2 · P1-12 接线补全）：长线模式下
-    # `recommendations` 就是 run_long_term 的结果，直接透传给简报，
-    # 避免简报内联再跑一遍长线全流程（重复网络/配额消耗 + 口径可能不一致）。
-    # 短线模式下简报仍按 config 阈值内联扫描（阈值已从硬编码 50 改为读 config）。
-    briefing_text = generate_market_briefing(recommendations, mode=args.mode,
-                                            source_status=_runtime_src,
-                                            long_recs=(recommendations
-                                                       if args.mode == 'long'
-                                                       else None))
-
-    # 2.5 数据质量巡检（T5，2026-09-06 第一梯队）：结果追加到简报尾部，
-    # 异常同时打 WARNING 日志。只读巡检，不改变简报既有内容。
-    # 注意：这里用独立 DataEngine——模块级行情缓存（分钟键）会命中刚才
-    # 选股拉取的同一份快照，几乎零成本。
-    try:
-        from core.data_quality_monitor import DataQualityMonitor, format_quality_line
-        dq = DataQualityMonitor().check_quotes(DataEngine().get_all_quotes())
-        briefing_text = briefing_text.rstrip('\n') + '\n' + format_quality_line(dq) + '\n'
-    except Exception as e:
-        logger.warning(f"数据质量巡检失败(忽略): {e}")
-
-    # 2.6 绩效漂移状态（2026-09-23 交接单 D7）：原结论只进日志/JSON，简报里没有。
-    #     仅在非 OK 时追加（OK 时避免噪声；ALERT/WATCH/未就绪都需要可见）。
-    try:
-        if drift_result and drift_result.get('verdict') not in (None, 'OK'):
-            _dv = drift_result.get('verdict')
-            _icon = {'ALERT': '🔴', 'WATCH': '🟡'}.get(_dv, '⚪')
-            briefing_text = briefing_text.rstrip('\n') + '\n' + (
-                f"{_icon} 绩效漂移: {_dv} — {drift_result.get('note', '')[:160]}\n")
-    except Exception as e:
-        logger.warning(f"简报追加漂移状态失败(忽略): {e}")
+    if args.mode == 'short' and prepared_report is not None:
+        release_reason = _post_commit_release_reason(recommendations, publish_time.date().isoformat(), beijing_now())
+        if release_reason:
+            logger.error('推荐事务已提交但输出前失效：%s；保留事务供历史审计', release_reason)
+            recommendations = [{'skip_reason': '提交后时效熔断：' + release_reason}]
+            reference_text = briefing_text = short_reference(recommendations[0]['skip_reason'], beijing_now())
+            prepared_report = None
 
     print(briefing_text)
 
+    if args.mode == 'short' and prepared_report is not None:
+        release_reason = _post_commit_release_reason(recommendations, publish_time.date().isoformat(), beijing_now())
+        if release_reason:
+            logger.error('控制台输出后、报告落盘前失效：%s；仅保留历史事务', release_reason)
+            recommendations = [{'skip_reason': '落盘前时效熔断：' + release_reason}]
+            reference_text = briefing_text = short_reference(recommendations[0]['skip_reason'], beijing_now())
+            prepared_report = None
+
     # 3. 保存简报文件
     report_generator = DailyReportGenerator()
-    path = report_generator.save_report(recommendations, args.mode)
-    # 同时保存完整简报版本
-    briefing_path = path.replace('.md', '_briefing.md')
-    with open(briefing_path, 'w', encoding='utf-8') as f:
-        f.write(briefing_text)
+    attempt_id = None
+    if args.mode == 'short' and not any(r.get('code') for r in (recommendations or [])):
+        attempt_id = beijing_now().strftime('%H%M%S%f')
+    path, briefing_path = _save_report_pair(report_generator, recommendations, args.mode, attempt_id,
+                                            prepared_report if reference_text is None else reference_text, briefing_text)
+    formal_result = False
+    completed_at = beijing_now()
+    if args.mode == 'short' and prepared_report is not None and any(r.get('code') for r in recommendations):
+        try:
+            PredictionTracker().record_short_artifacts(publish_time.date().isoformat(), path, briefing_path)
+        except Exception as exc:
+            logger.error('报告文件审计记录失败：%s；文件落盘时间不可验证', exc)
+            release_reason = '正式报告文件核验失败。'
+        else:
+            completed_at = beijing_now()
+            release_reason = _post_commit_release_reason(recommendations, publish_time.date().isoformat(), completed_at)
+        if release_reason:
+            when = beijing_now()
+            briefing_text = short_reference(release_reason, when)
+            path, briefing_path = _save_report_pair(report_generator, [{'skip_reason': release_reason}], 'short',
+                                                    when.strftime('%H%M%S%f'), briefing_text, briefing_text)
+            print(briefing_text)
+            completed_at = beijing_now()
+        else:
+            formal_result = True
+    if args.mode == 'short':
+        _emit_short_result('formal' if formal_result else 'reference', completed_at, report_path=path,
+                           briefing_path=briefing_path, briefing_text=briefing_text,
+                           quote_cutoff=recommendations[0]['quote_cutoff'] if formal_result else None)
     print(f"\n📝 报告已保存: {path}")
     print(f"📊 简报已保存: {briefing_path}")
 
@@ -599,43 +773,19 @@ def main():
     if args.out:
         out_dir = os.path.dirname(os.path.abspath(args.out))
         os.makedirs(out_dir, exist_ok=True)
-        with open(args.out, 'w', encoding='utf-8') as f:
-            f.write(briefing_text)
-        print(f"📤 简报已另存: {args.out}")
+        try:
+            with open(args.out, 'x', encoding='utf-8') as f:
+                f.write(briefing_text)
+            print(f"📤 简报已另存: {args.out}")
+        except FileExistsError:
+            logger.warning('另存路径已存在，保留原文件: %s', args.out)
 
     # 4. 自动回填 T+1 结果（2026-08-15 起挪到凌晨独立跑 scripts/backfill_pending.py：
     #    qfq 走 baostock ~8s/条，14:45 贴收盘，回填拖延会推迟报告生成；
     #    凌晨数据已完整，回填与策略无依赖，时序无关。cron: dream-backfill 3:15）
 
-    # 5. 检查优化器是否触发（仅产报告，不自动写入）
-    #    零推荐日（元信息条目 = 无 code）跳过：优化器产出的是"权重调整建议"，
-    #    当日没有真实推荐时触发它没有意义（与历史 `if recommendations` 语义一致）。
-    if recommendations and args.mode == 'short' and recommendations[0].get('code'):
-        tracker = PredictionTracker()
-        optimizer = WeightsOptimizer(
-            min_records=config.get('model', {}).get('min_records_for_optimize', 60)
-        )
-        report = optimizer.check_and_report(
-            tracker,
-            {'short': config.get('short_term', {}).get('weights', {}),
-             'long': config.get('long_term', {}).get('weights', {})},
-            mode=args.mode
-        )
-
-        if report and report.get('triggered'):
-            _print_optimizer_report(report)
-            # 将报告写入文件供后续审批
-            report_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                                      'data', 'reports')
-            os.makedirs(report_dir, exist_ok=True)
-            report_path = os.path.join(
-                report_dir,
-                f"optimizer_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-            )
-            with open(report_path, 'w', encoding='utf-8') as f:
-                json.dump(report, f, ensure_ascii=False, indent=2)
-            print(f"📄 优化器报告已保存: {report_path}")
-            print(f"⚠️  新权重未自动生效，需要审批后执行 apply_from_report()")
+    # Historical tracker outcomes are proxy returns, not execution-ledger OOS
+    # evidence. Do not produce operational weight proposals from that data.
 
 
 def _print_optimizer_report(report: dict):
@@ -699,4 +849,11 @@ def _print_optimizer_report(report: dict):
 
 
 if __name__ == '__main__':
-    main()
+    from scripts.daily_job import job_lock
+    _lock_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              'data', 'cache', 'eod_stock_picker.lock')
+    with job_lock(_lock_path) as _acquired:
+        if not _acquired:
+            logger.error('另一选股进程仍在运行，本次不启动')
+            sys.exit(1)
+        main()

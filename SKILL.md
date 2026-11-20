@@ -11,7 +11,9 @@ version: 4.4
 
 兼容 Claude Code · OpenClaw · Codex · Hermes
 
-**状态（2026-09-21）**：代码冻结（稳定版 v-G），进入观察期只观察不开发。565 单元测试全过 + 门禁 9/0 + 六维验证（含零让渡无副作用证明）。下个交易日 14:45 起为新版权重首次实盘。
+**当前开发基线**：至少 754 单元测试，结果以最新隔离测试为准；V5 尚未完成生产验收。
+
+**历史状态（2026-09-21）**：代码冻结（稳定版 v-G），进入观察期只观察不开发。565 单元测试全过 + 门禁 9/0 + 六维验证（含零让渡无副作用证明）。下个交易日 14:45 起为新版权重首次实盘。
 
 ---
 
@@ -266,13 +268,12 @@ ensemble=model，不构成第二意见、不做任何调整）。
 
 ---
 
-**自动化时间表（生产实际状态）**
+**尾盘调度核验（2026-11-20）**
 
-- 交易日 14:45 Hermes cron `stock-picker-daily`：选股 + 简报（推送通道属宿主环境 WorkBuddy ClawBot，脚本不内嵌推送）
-- 每天 3:15 `dream-backfill`：T+1/T+5/T+20 结果回填（独立脚本 `backfill_pending.py`，凌晨数据完整、与策略无时序依赖）
-- 交易日 19:35 复盘笔记自动化（WorkBuddy）：postmortem add/backfill，周五额外输出周命中率
-- 周五 16:00 `stock-picker-weekly-backtest`；每月 1 日 `stock-picker-monthly-review`（IC 趋势 + 降权提案，有闸门不静默生效）
-- 周六/周日 10:00 `stock-picker-asharehub-prefetch[-sun]`：非交易日配额预取（daily_job 非交易日自动分流）
+- WorkBuddy「A股每日调度-尾盘选股或配额预取」配置为每日 14:50。运行记录有晚跑、漏跑和引用旧简报的实例。Hermes 的旧 `stock-picker-daily` 已暂停。
+- 宿主接入命令为 `python scripts/daily_job.py --time-mode auto --host-briefing`。仅交付本次成功进程输出的 `V5_HOST_BRIEFING`。`formal` 须在实际交付前核对 `valid_until_beijing`，`reference` 用于本次参考简报，`no_new_report` 表示本次无文件。详细状态见 `references/v5_release_status.md`。
+
+历史排程还包括凌晨 `dream-backfill`、19:35 复盘笔记、周五 `stock-picker-weekly-backtest`、每月 `stock-picker-monthly-review` 和周末 `stock-picker-asharehub-prefetch[-sun]`。宿主当前配置及运行记录以各自的调度数据库为准。
 
 **观察期安排（2026-09-19 冻结后）**
 

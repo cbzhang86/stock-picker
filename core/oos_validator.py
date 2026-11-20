@@ -519,9 +519,8 @@ class OOSValidator:
                     # ⚠️ 2026-09-18 全项目审查 P2-3（已知口径差）：实盘
                     # `factor_library.calc_hot_theme_score` 还会叠加"板块涨幅 +15 /
                     # 板块龙头 +5"（可达 85-90 分），而 OOS 面板**无板块快照**，
-                    # 只能用 70/50 二值近似 → **OOS 会低估 hot_theme 的区分度**，
-                    # 进而可能低估其 IC 与应有权重。待 blocks/concepts 历史快照
-                    # 积累后应改用与实盘同口径复算（见 docs 全项目审查报告 P2-3）。
+                    # 只能用 70/50 二值近似，偏差方向无法预先确定。
+                    # 旧表没有采集时间，事后回填亦不能证明信号时点已可得。
                     hot['hot_theme'] = 70.0
                     df = df.merge(hot[['date', 'code', 'hot_theme']],
                                   on=['date', 'code'], how='left')
@@ -1169,6 +1168,11 @@ class OOSValidator:
         split = result.get('split', {})
         lines = []
         lines.append('# 样本外因子 IC 验证报告')
+        lines.append('')
+        lines.append('> **旧版研究诊断，非生产验收**：日期切分不能证明历史股票池、'
+                     '因子在 14:50 已可得，也不能证明可执行成交或扣成本收益。'
+                     '旧因子表可能包含事后回填且缺少采集时点；本报告不可作为'
+                     '模型优越性或调整生产权重的独立证据。')
         lines.append('')
         lines.append(f"- 样本：{meta.get('n_rows', 0)} 行 / {meta.get('n_codes', 0)} 只 / "
                      f"{meta.get('n_days', 0)} 个交易日")

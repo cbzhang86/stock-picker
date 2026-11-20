@@ -1,0 +1,103 @@
+"""Collect one genuine Tencent snapshot; configure scheduling separately.
+
+This does not generate recommendations or orders. Data is stored in a new,
+separate database; no historical data is synthesized.
+"""
+import argparse
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import time
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
+
+
+def store_snapshot(path, frame, received_at, *, universe_snapshot=None):
+    required = {'code', 'quote_time', 'price', 'volume', 'amount',
+                'bid1_price', 'bid1_qty_raw', 'ask1_price', 'ask1_qty_raw'}
+    if frame is None or frame.empty or not required <= set(frame.columns):
+        raise ValueError('实时快照为空或字段缺失')
+    expected = frame.attrs.get('expected_codes')
+    if not isinstance(expected, int) or expected <= 0 or frame['code'].duplicated().any():
+        raise ValueError('股票池规模未知或代码重复')
+    if universe_snapshot is not None:
+        known = universe_snapshot.get('codes') or []
+        observed = universe_snapshot.get('observed_at')
+        if (len(known) != expected or len(set(known)) != expected or
+                not set(frame['code'].astype(str).str.zfill(6)) <= set(known) or
+                observed is None or observed.date() != received_at.date() or observed > received_at or
+                not universe_snapshot.get('snapshot_id') or not universe_snapshot.get('source')):
+            raise ValueError('股票池快照与采集行情不一致')
+    records = [(received_at.isoformat(), str(r.code).zfill(6), str(r.quote_time),
+                float(r.price), float(r.volume), float(r.amount), r.bid1_price,
+                r.bid1_qty_raw, r.ask1_price, r.ask1_qty_raw)
+               for r in frame.itertuples(index=False)]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables - {'intraday_snapshots_v5', 'intraday_quotes_v5', 'intraday_universe_refs_v5'}:
+            raise ValueError('只能写入独立的盘中快照数据库')
+        conn.execute('''CREATE TABLE IF NOT EXISTS intraday_snapshots_v5 (
+            received_at TEXT PRIMARY KEY, source TEXT NOT NULL,
+            expected_codes INTEGER NOT NULL, received_codes INTEGER NOT NULL,
+            volume_unit TEXT NOT NULL, amount_unit TEXT NOT NULL, depth_unit TEXT NOT NULL)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS intraday_quotes_v5 (
+            received_at TEXT NOT NULL, code TEXT NOT NULL, source_time TEXT NOT NULL,
+            price REAL NOT NULL, volume REAL NOT NULL, amount REAL NOT NULL,
+            bid1_price REAL, bid1_qty_raw REAL, ask1_price REAL, ask1_qty_raw REAL,
+            PRIMARY KEY(received_at,code))''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_intraday_v5_code_source ON intraday_quotes_v5(code,source_time,received_at)')
+        conn.execute('''CREATE TABLE IF NOT EXISTS intraday_universe_refs_v5 (
+            received_at TEXT PRIMARY KEY, universe_id TEXT NOT NULL,
+            observed_at TEXT NOT NULL, source TEXT NOT NULL)''')
+        conn.execute('INSERT INTO intraday_snapshots_v5 VALUES (?,?,?,?,?,?,?)',
+                     (received_at.isoformat(), 'tencent_quote', expected, len(records),
+                      'source_native_unknown', 'CNY_from_10000_CNY', 'source_native_unknown'))
+        conn.executemany('INSERT INTO intraday_quotes_v5 VALUES (?,?,?,?,?,?,?,?,?,?)', records)
+        if universe_snapshot is not None:
+            conn.execute('INSERT INTO intraday_universe_refs_v5 VALUES (?,?,?,?)',
+                         (received_at.isoformat(), universe_snapshot['snapshot_id'],
+                          universe_snapshot['observed_at'].isoformat(), universe_snapshot['source']))
+    return len(records)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', default=os.path.join(PROJECT_ROOT, 'data', 'cache', 'intraday_quotes_v5.db'))
+    parser.add_argument('--universe-db', default=os.path.join(PROJECT_ROOT, 'data', 'cache', 'universe_v5.db'))
+    args = parser.parse_args()
+    from core.trading_calendar import beijing_now, is_trading_day_readonly
+    from core.ashare_session import continuous_session_end
+    from core.data_engine import DataEngine, close_thread_conns
+    from scripts.prewarm_v5_kline import fetch_current_codes
+    from core.v5_universe_cache import append_universe, read_universe
+    now = beijing_now()
+    deadline = continuous_session_end(now)
+    if is_trading_day_readonly(now.date()) is not True or deadline is None:
+        raise RuntimeError('仅在交易日连续竞价时段采集')
+    try:
+        engine = DataEngine(initialize_legacy=False)
+        universe = read_universe(args.universe_db, as_of=beijing_now())
+        if universe is None:
+            codes = fetch_current_codes(engine)
+            observed = beijing_now()
+            if observed >= deadline:
+                raise RuntimeError('股票池采集完成时已超过窗口')
+            snapshot_id = append_universe(args.universe_db, codes, observed_at=observed,
+                                          source='akshare_stock_info_a_code_name')
+            universe = {'codes': codes, 'observed_at': observed,
+                        'snapshot_id': snapshot_id, 'source': 'akshare_stock_info_a_code_name'}
+        engine._all_codes = universe['codes']
+        frame = engine.get_all_quotes()
+        received = beijing_now()
+        if received.date() != now.date() or received >= deadline:
+            raise RuntimeError('采集完成时已超过窗口')
+        print('已记录真实快照行数:', store_snapshot(args.db, frame, received, universe_snapshot=universe))
+    finally:
+        close_thread_conns()
+
+
+if __name__ == '__main__':
+    main()

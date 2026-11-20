@@ -12,6 +12,7 @@
 """
 import sys
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import scripts.eod_stock_picker as eod
@@ -38,15 +39,19 @@ def _patch_runner(test_case, allow_value, is_trading_day_return):
     ctx = mock.patch.object(eod, 'ShortTermStrategy', return_value=strat)
     ctx_collector = mock.patch.object(eod, 'FactorDataCollector', return_value=collector)
     ctx_tracker = mock.patch.object(eod, 'PredictionTracker', return_value=tracker)
-    ctx_cal = mock.patch('core.trading_calendar.is_trading_day',
+    ctx_cal = mock.patch('core.trading_calendar.is_trading_day_readonly',
                          return_value=is_trading_day_return)
+    # 时间有效性有独立测试；这里隔离非交易日守卫的行为。
+    ctx_fresh = mock.patch('core.data_quality_monitor.DataQualityMonitor.recommendation_freshness_reason',
+                           return_value=None)
     ctx.__enter__()
     ctx_collector.__enter__()
     ctx_tracker.__enter__()
     ctx_cal.__enter__()
+    ctx_fresh.__enter__()
     return {
         'strat': strat, 'collector': collector, 'tracker': tracker,
-        'exit': [ctx, ctx_collector, ctx_tracker, ctx_cal],
+        'exit': [ctx, ctx_collector, ctx_tracker, ctx_cal, ctx_fresh],
     }
 
 
@@ -66,19 +71,29 @@ class TestNonTradingGuardBehavior(unittest.TestCase):
         """非交易日 + 默认参数（守卫默认开启）→ 不写 predictions、不采集因子。"""
         h = self._run(allow_value=False, is_trading_day_return=False)
         h['collector'].collect.assert_not_called()
-        h['tracker'].log_prediction.assert_not_called()
+        h['tracker'].log_short_batch.assert_not_called()
 
-    def test_nontrading_day_allow_flag_writes(self):
-        """非交易日 + --allow-non-trading-day → 落库（因子采集 + 写入预测）。"""
+    def test_nontrading_day_allow_flag_does_not_publish(self):
+        """允许非交易日研究不等于允许直接发布正式推荐。"""
         h = self._run(allow_value=True, is_trading_day_return=False)
         h['collector'].collect.assert_called_once()
-        h['tracker'].log_prediction.assert_called_once()
+        h['tracker'].log_short_batch.assert_not_called()
 
-    def test_trading_day_always_writes(self):
-        """交易日（无论 allow 标志）→ 正常落库。"""
+    def test_trading_day_direct_call_does_not_publish(self):
+        """正式记录必须通过带报告事务的入口。"""
         h = self._run(allow_value=False, is_trading_day_return=True)
         h['collector'].collect.assert_called_once()
-        h['tracker'].log_prediction.assert_called_once()
+        h['tracker'].log_short_batch.assert_not_called()
+
+    def test_deferred_recording_waits_for_report_publication(self):
+        handles = _patch_runner(self, False, True)
+        try:
+            result = eod.run_short_term({}, defer_recording=True)
+        finally:
+            for c in handles['exit']:
+                c.__exit__(None, None, None)
+        self.assertEqual(result, [_REC])
+        handles['tracker'].log_short_batch.assert_not_called()
 
 
 class TestNonTradingGuardArgparse(unittest.TestCase):
@@ -88,13 +103,14 @@ class TestNonTradingGuardArgparse(unittest.TestCase):
     def _parse_allow(self, argv):
         captured = {}
 
-        def fake_run(config, allow_non_trading_day=False):
+        def fake_run(config, allow_non_trading_day=False, defer_recording=False):
             captured['allow'] = allow_non_trading_day
             raise _StopMain()
 
         with mock.patch.object(eod, 'run_short_term', fake_run), \
              mock.patch.object(eod, 'load_config', return_value={}), \
              mock.patch.object(eod, 'show_status', return_value=None), \
+             mock.patch('core.trading_calendar.beijing_now', return_value=datetime(2026, 11, 10, 14, 50)), \
              mock.patch.object(sys, 'argv', argv):
             try:
                 eod.main()

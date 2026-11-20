@@ -28,18 +28,21 @@ class DailyReportGenerator:
         except Exception:
             return datetime.now().strftime('%Y%m%d')
 
-    def save_report(self, recommendations: list, mode: str = 'short') -> str:
+    def save_report(self, recommendations: list, mode: str = 'short', *, attempt_id: str = None,
+                    report_text: str = None) -> str:
         """
         生成并保存每日报告
 
         返回：文件路径
         """
         today = self._today_str()
-        report = generate_daily_report(recommendations, mode)
+        report = generate_daily_report(recommendations, mode) if report_text is None else report_text
 
-        fname = f"{mode}_{today}.md"
+        if attempt_id is not None and (not attempt_id.isascii() or not attempt_id.isdigit()):
+            raise ValueError('尝试编号必须为数字')
+        fname = f"{mode}_{today}" + (f"_attempt_{attempt_id}" if attempt_id else '') + '.md'
         path = os.path.join(self.output_dir, fname)
-        with open(path, 'w', encoding='utf-8') as f:
+        with open(path, 'x', encoding='utf-8', newline='') as f:
             f.write(report)
 
         logger.info(f"报告已保存: {path}")

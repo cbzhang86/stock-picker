@@ -16,10 +16,7 @@
   check_and_report() → 产出报告不写入 → 用户审批 → apply_from_report() 写入
   maybe_optimize() 保留原逻辑但不自动写入（降级为只报告）
 
-⚠️ 写权重唯一入口已收敛（2026-09-17）：v1.json 的唯一写入口是
-  scripts/calibrate_weights.py --apply（需人工审批）。
-  本模块的 apply_from_report() 不再写 v1.json（改为只产出诊断日志），
-  以避免与 calibrate_weights.py 形成双写入口冲突。
+本模块及旧 IC 校准器均不写生产权重。历史代理收益不构成 V5 验收证据。
 """
 
 import json
@@ -261,7 +258,7 @@ class WeightsOptimizer:
             results, factor_columns, new_weights
         )
 
-        report['summary'] += ' → 已生成权重建议，等待审批'
+        report['summary'] += ' → 已生成研究诊断，不用于生产权重调整'
         logger.info(report['summary'])
 
         # 记录本次触发时的训练记录数，供下次定期检查使用
@@ -274,17 +271,14 @@ class WeightsOptimizer:
     def apply_from_report(self, report: Dict) -> bool:
         """⚠️ 权重写入已收敛（2026-09-17）：本函数**不再写入任何权重文件**。
 
-        写权重唯一入口 = scripts/calibrate_weights.py --apply（需人工审批）。
-        原实现会同步 data/weights/v1.json，与 calibrate_weights.py 形成双写
-        入口冲突，已被移除。本函数现在只产出诊断日志（打印），供人工在审批
-        `calibrate_weights.py --apply` 时参考 Ridge 建议。
+        原实现会同步 data/weights/v1.json，现仅产出诊断日志。
+        旧 IC 校准器同样不能用于生产切换。
 
         参数：
           report: check_and_report 返回的报告
 
         返回：
-          bool —— 始终返回 False，表示"未执行写入"（权重需经
-          calibrate_weights.py 人工审批后写入）。保留签名以兼容手动审批工作流。
+          bool —— 始终返回 False，表示未执行写入。
         """
         if not report or not report.get('proposed_weights'):
             logger.warning("报告为空或无建议权重，跳过（不写入）")
@@ -294,10 +288,9 @@ class WeightsOptimizer:
         new_weights = report['proposed_weights']
 
         # —— 收敛后：仅诊断，不写 v1.json ——
-        # 写权重唯一入口 = scripts/calibrate_weights.py --apply（需人工审批），2026-09-17 收敛。
         logger.warning(
             "⚠️ 权重写入已收敛：apply_from_report 不再写 v1.json。"
-            "写权重唯一入口 = scripts/calibrate_weights.py --apply（需人工审批）。"
+            "旧 IC 校准器也不能用于生产切换；代理收益尚未验证。"
             "以下为 Ridge 优化器建议权重（仅诊断，未生效）："
         )
         for f, w in sorted(new_weights.items(), key=lambda kv: -kv[1]):
