@@ -132,11 +132,14 @@ class ReportPreservationTests(unittest.TestCase):
 
     def test_model_stop_generates_audit_report_without_full_market_briefing(self):
         from scripts import eod_stock_picker as eod
+        quotes = pd.DataFrame([{'code': '600000', 'price': 10, 'quote_time': '20261110144958',
+                                'quote_received_at': '2026-11-10T14:49:59', 'pct_chg': 2, 'amount': 2e8}])
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as d, \
              patch.object(sys, 'argv', ['eod_stock_picker.py', '--mode', 'short', '--out', str(Path(d) / 'result.md')]), \
              patch.object(eod, 'load_config', return_value={}), \
-             patch.object(eod, 'run_short_term', return_value=[{'skip_reason': '模型口径熔断'}]), \
+             patch.object(eod, 'run_short_term', return_value=[{'skip_reason': '模型口径熔断',
+                                                               '_reference_quotes': quotes}]), \
              patch.object(eod, 'generate_market_briefing') as full_briefing, \
              patch.object(eod, 'DataEngine') as engine, \
              patch.object(eod, '_record_short_predictions') as record, \
@@ -145,8 +148,34 @@ class ReportPreservationTests(unittest.TestCase):
              redirect_stdout(output):
             eod.main()
             self.assertIn('模型口径熔断', (Path(d) / 'result.md').read_text(encoding='utf-8'))
+            result, = short_results(output)
+            self.assertEqual(result['status'], 'reference')
+            briefing = Path(result['briefing_path']).read_text(encoding='utf-8')
+            self.assertIn('同一行情日有效样本 1 只', briefing)
+            self.assertIn('样本涨跌分布：上涨 1', briefing)
+            self.assertIn('600000', briefing)
         full_briefing.assert_not_called()
         engine.assert_not_called()
+        record.assert_not_called()
+
+    def test_shadow_candidates_are_not_published_when_clock_is_in_window(self):
+        from scripts import eod_stock_picker as eod
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             patch.object(sys, 'argv', ['eod_stock_picker.py', '--mode', 'short']), \
+             patch.object(eod, 'load_config', return_value={}), \
+             patch.object(eod, 'run_short_term', return_value=[{'code': '600001', 'shadow': True,
+                                                               'shadow_reason': '市场风控停推'}]), \
+             patch.object(eod, '_record_short_predictions') as record, \
+             patch.object(eod, 'DailyReportGenerator', return_value=DailyReportGenerator(d)), \
+             patch('core.trading_calendar.beijing_now', return_value=datetime(2026, 11, 10, 14, 50)), \
+             redirect_stdout(output):
+            eod.main()
+            result, = short_results(output)
+            self.assertEqual(result['status'], 'reference')
+            briefing = Path(result['briefing_path']).read_text(encoding='utf-8')
+            self.assertIn('市场风控停推', briefing)
+            self.assertNotIn('600001', briefing)
         record.assert_not_called()
 
     def test_late_start_creates_reference_without_formal_scoring_or_db_publication(self):
@@ -165,7 +194,7 @@ class ReportPreservationTests(unittest.TestCase):
              patch.object(sys, 'argv', ['eod_stock_picker.py', '--mode', 'short']), \
              patch.object(eod, 'load_config', return_value={}), \
              patch.object(eod, 'run_short_term') as score, patch.object(eod, 'PredictionTracker') as tracker, \
-             patch.object(eod, 'DataEngine', return_value=engine), \
+             patch.object(eod, 'DataEngine', return_value=engine) as reference_engine, \
              patch.object(eod, 'DailyReportGenerator', return_value=DailyReportGenerator(d)), \
              redirect_stdout(output):
             for second in (0, 1):
@@ -183,6 +212,8 @@ class ReportPreservationTests(unittest.TestCase):
             records = short_results(output)
             self.assertEqual([item['status'] for item in records], ['reference', 'reference'])
             self.assertEqual([Path(item['briefing_path']) for item in records], reports)
+        self.assertEqual([entry.kwargs for entry in reference_engine.call_args_list],
+                         [{'initialize_legacy': False}, {'initialize_legacy': False}])
         score.assert_not_called()
         tracker.assert_not_called()
 

@@ -77,4 +77,4 @@ def save_expired_reference(result, directory, at):
         stream.write(raw)
     return {**result, 'status': 'reference', 'briefing_path': str(path),
             'briefing_sha256': hashlib.sha256(raw).hexdigest(), 'briefing_text': text,
-            'checked_at_beijing': at.isoformat()}
+            'checked_at_beijing': at.isoformat(), 'valid_until_beijing': None}

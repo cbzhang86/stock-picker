@@ -7,14 +7,15 @@ cron/自动化任务只需"每天固定时间叫醒"，无需自己区分交易�
 逻辑：
   1. 交易日 14:50 场景   → 尾盘选股（eod_stock_picker --mode short）
   2. 非交易日任意时段    → ASHareHub 闲置配额预取（prefetch_asharehub.py）
-  3. 日历不可用（兜底）  → 工作日按选股处理（--skip-non-trading-day 防污染落库），
-                           周末按预取处理——保守且不产生错误数据。
+  3. 日历不可用          → 停止自动分流，记录日历缺失。
 
 用法：
-  python scripts/daily_job.py [--time-mode auto|eod|prefetch]
-    --time-mode auto     默认：交易日→eod，非交易日→prefetch（按当前小时微调）
-    --time-mode eod      强制走选股（仍带 --skip-non-trading-day 保险）
+  python scripts/daily_job.py [--time-mode auto|eod|prefetch|maintenance]
+    --time-mode auto     默认，交易日走短线，非交易日走预取
+    --time-mode eod      交易日运行短线，窗口外也可生成参考简报
     --time-mode prefetch 强制走预取（脚本内置交易日守卫，交易日会自动跳过）
+    --time-mode maintenance  15:00 后运行盘后维护
+    --host-briefing      仅输出结构化的本次简报，省略人读正文
 
 退出码：0=成功，1=失败（调度器可感知）。
 
@@ -360,9 +361,6 @@ def _run_eod(*, host_briefing=False) -> int:
     _precheck_quota()
     # Let the child finish its reference briefing if it starts late or crosses
     # the formal window. The normal watchdog still bounds a hung child.
-    if not host_briefing:
-        return _run('eod_stock_picker.py', ['--mode', 'short'])
-
     from reports.short_delivery import (CHILD_RESULT_PREFIX, HOST_BRIEFING_PREFIX,
                                         read_current_briefing, save_expired_reference)
     records = []
@@ -378,12 +376,29 @@ def _run_eod(*, host_briefing=False) -> int:
     finished = _beijing_now()
     try:
         result = read_current_briefing(records, reports_dir, started_at=now, finished_at=finished)
+        if result['status'] == 'formal':
+            finished = _beijing_now()
+            if finished.date() != now.date():
+                raise ValueError('简报校验时已跨过北京时间运行日期')
+            result['checked_at_beijing'] = finished.isoformat()
+            if finished >= datetime.fromisoformat(result['valid_until_beijing']):
+                result['status'] = 'formal_expired'
         if result['status'] == 'formal_expired':
             result = save_expired_reference(result, reports_dir, finished)
     except (OSError, ValueError, TypeError) as exc:
         logger.error('本次简报交付验证未通过：%s', exc)
         return 1
+    if not host_briefing and result['briefing_text'] is not None:
+        _write_console(result['briefing_text'])
     print(HOST_BRIEFING_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
+    receipt = {key: value for key, value in result.items() if key != 'briefing_text'}
+    receipt.update(started_at_beijing=now.isoformat(), parent_pid=os.getppid())
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, f'daily_job_{now:%Y%m%d}.log'), 'a', encoding='utf-8') as log:
+            log.write('V5_LOCAL_HANDOFF ' + json.dumps(receipt, ensure_ascii=True) + '\n')
+    except OSError as exc:
+        logger.warning('本机简报核验记录写入失败：%s', exc)
     return 0
 
 
@@ -425,7 +440,7 @@ def _weekly_kline_prefetch_enabled() -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description='每日统一调度入口')
     parser.add_argument('--time-mode', choices=['auto', 'eod', 'prefetch', 'maintenance'], default='auto')
-    parser.add_argument('--host-briefing', action='store_true', help='向宿主输出已核验的本次简报 JSON')
+    parser.add_argument('--host-briefing', action='store_true', help='仅输出结构化的本次简报，省略人读正文')
     parser.add_argument('--scheduled-date', type=date.fromisoformat, help='宿主提供的原排程北京时间日期')
     args = parser.parse_args()
     if args.host_briefing and args.time_mode not in ('auto', 'eod'):

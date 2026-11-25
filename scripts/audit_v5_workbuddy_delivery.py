@@ -3,9 +3,13 @@ import argparse
 import json
 import re
 import sqlite3
-from contextlib import closing
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -23,11 +27,10 @@ def _briefing_refs(value):
 def audit_workbuddy(db_path, automation_id, start, end):
     if start > end or not automation_id:
         raise ValueError('需要有效日期区间和指定任务')
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
     lower = int(datetime.combine(start, time(), tzinfo=BEIJING).timestamp() * 1000)
     upper = int(datetime.combine(end + timedelta(days=1), time(), tzinfo=BEIJING).timestamp() * 1000)
     report = []
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('BEGIN')
         task = conn.execute('SELECT name,status,next_run_at FROM automations WHERE id=?', (automation_id,)).fetchone()

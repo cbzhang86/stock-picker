@@ -69,7 +69,7 @@ class TestForwardReturns(unittest.TestCase):
         p = pd.DataFrame({'code': ['C0', 'C0'], 'date': ['2026-01-01', '2026-01-02'],
                           'open': [10.0, 10.5], 'close': [10.2, 10.7],
                           'volume': [1e6, 1e6], 'amount': [1e8, 1e8]})
-        out = v._compute_forward_returns(p)
+        out = v._compute_forward_returns(p, p['date'])
         for col in (RET_HOLD1D, RET_HOLD3D, RET_HOLD5D, RET_INTRADAY, RET_OVERNIGHT):
             self.assertIn(col, out.columns, f'缺收益口径列 {col}')
 
@@ -81,7 +81,7 @@ class TestForwardReturns(unittest.TestCase):
                           'open': [10.0, 10.2, 10.4],
                           'close': [10.0, 11.0, 9.0],
                           'volume': [1e6] * 3, 'amount': [1e8] * 3})
-        out = v._compute_forward_returns(p)
+        out = v._compute_forward_returns(p, p['date'])
         buy = 10.0 * (1 + SLIPPAGE) * (1 + COMMISSION + TRANSFER_FEE)
         sell = 11.0 * (1 - SLIPPAGE) * (1 - COMMISSION - TRANSFER_FEE - STAMP_DUTY)
         self.assertAlmostEqual(out[RET_HOLD1D].iloc[0], (sell / buy - 1) * 100,
@@ -94,7 +94,7 @@ class TestForwardReturns(unittest.TestCase):
                           'date': ['2026-01-01', '2026-01-02'],
                           'open': [10.0, 12.0], 'close': [10.0, 13.0],
                           'volume': [1e6, 1e6], 'amount': [1e8, 1e8]})
-        out = v._compute_forward_returns(p)
+        out = v._compute_forward_returns(p, p['date'])
         buy_o = 12.0 * (1 + SLIPPAGE) * (1 + COMMISSION + TRANSFER_FEE)
         sell = 13.0 * (1 - SLIPPAGE) * (1 - COMMISSION - TRANSFER_FEE - STAMP_DUTY)
         self.assertAlmostEqual(out[RET_INTRADAY].iloc[0], (sell / buy_o - 1) * 100,
@@ -107,11 +107,26 @@ class TestForwardReturns(unittest.TestCase):
                           'date': ['2026-01-01', '2026-01-02'],
                           'open': [10.0, 0.0], 'close': [10.0, 0.0],
                           'volume': [1e6, 0], 'amount': [1e8, 0]})
-        out = v._compute_forward_returns(p)
+        out = v._compute_forward_returns(p, p['date'])
         self.assertTrue(pd.isna(out[RET_HOLD1D].iloc[0]),
                         '次日 close<=0 时 ret_hold1d 应为 NaN')
         self.assertTrue(pd.isna(out[RET_INTRADAY].iloc[0]),
                         '次日 open<=0 时 ret_intraday 应为 NaN')
+
+    def test_exact_session_and_positive_volume_are_required_for_proxy(self):
+        sessions = ['2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19']
+        rows = [('gap', day, 100) for day in (sessions[0], *sessions[2:])]
+        rows += [('halt', day, volume) for day, volume in zip(sessions, (100, 0, 100, 100, 100))]
+        rows += [('active', day, 100) for day in sessions]
+        panel = pd.DataFrame(rows, columns=['code', 'date', 'volume']).assign(open=10, close=11)
+        labeled = OOSValidator._compute_forward_returns(panel, sessions)
+        first_day = labeled.loc[labeled['date'].eq(sessions[0])].set_index('code')
+        for ret in (RET_HOLD1D, RET_INTRADAY, RET_OVERNIGHT):
+            self.assertTrue(pd.isna(first_day.loc['gap', ret]))
+            self.assertTrue(pd.isna(first_day.loc['halt', ret]))
+            self.assertTrue(np.isfinite(first_day.loc['active', ret]))
+        self.assertTrue(pd.isna(first_day.loc['gap', RET_HOLD3D]))
+        self.assertTrue(np.isfinite(first_day.loc['active', RET_HOLD3D]))
 
 
 class TestDailyIcSemantics(unittest.TestCase):
@@ -225,7 +240,7 @@ class TestIcDecayMapping(unittest.TestCase):
                           'open': [10.0, 10.1, 10.2],
                           'close': [10.0, 10.2, 9.8],
                           'volume': [1e6] * 3, 'amount': [1e8] * 3})
-        p = v._compute_forward_returns(p)
+        p = v._compute_forward_returns(p, p['date'])
         p = p.assign(f=[1.0, 2.0, 3.0])
         out = v.ic_decay(p, factors=['f'], horizons=(1, 3, 5))
         self.assertIn('f', out)

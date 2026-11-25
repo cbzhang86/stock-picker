@@ -288,8 +288,11 @@ def run_short_term(config: dict, allow_non_trading_day: bool = False,
         reason = DataQualityMonitor.recommendation_freshness_reason(recommendations, beijing_now())
         if reason:
             logger.warning('正式推荐落库前停推: %s', reason)
-            return [{'skip_reason': '数据时效熔断：' + reason,
-                     'data_source_status': strategy.data_engine.get_data_source_summary()}]
+            stopped = {'skip_reason': '数据时效熔断：' + reason,
+                       'data_source_status': strategy.data_engine.get_data_source_summary()}
+            if defer_recording:
+                stopped['_reference_quotes'] = recommendations[0].get('_reference_quotes')
+            return [stopped]
 
     if guard_skip or defer_recording:
         return recommendations
@@ -494,14 +497,8 @@ def show_status(config: dict):
 
 
 def _short_briefing(recommendations):
-    """Render the already computed short result without fetching more data."""
-    if not recommendations:
-        return '本次无达标短线推荐。\n'
+    """Render the short recommendation without fetching more data."""
     first = recommendations[0]
-    if first.get('skip_reason'):
-        return f"本次无正式短线推荐。{first['skip_reason']}\n"
-    if first.get('no_qualified') or not first.get('code'):
-        return '本次无达标短线推荐。\n'
     lines = ['短线尾盘推荐', '供人工决定是否买入，目标在下一交易日按纪律卖出。']
     for name, status in (first.get('data_source_status') or {}).items():
         label = status.get('label', name)
@@ -567,12 +564,11 @@ def main():
             recommendations = run_short_term(config,
                                              allow_non_trading_day=args.allow_non_trading_day,
                                              defer_recording=True)
-            briefing_text = _short_briefing(recommendations)
         else:
             reason = '本次启动时间在正式尾盘窗口之外。'
             quotes = None
             try:
-                quotes = DataEngine().get_all_quotes()
+                quotes = DataEngine(initialize_legacy=False).get_all_quotes()
             except Exception as exc:
                 logger.warning('参考简报获取行情失败：%s', exc)
             reference_text = short_reference_briefing(beijing_now(), reason, quotes=quotes)
@@ -656,11 +652,14 @@ def main():
         candidates = [row for row in original_short_rows if row.get('code') and not row.get('shadow')]
         return short_reference_briefing(now, reason, quotes=first.get('_reference_quotes'), candidates=candidates)
 
-    if (args.mode == 'short' and reference_text is None and not _short_formal_window(beijing_now())
-            and not any(row.get('code') for row in original_short_rows)):
-        reason = (original_short_rows[0].get('skip_reason') if original_short_rows else None) or '已离开正式尾盘窗口。'
-        reference_text = briefing_text = short_reference(reason, beijing_now())
-        recommendations = [{'skip_reason': reason}]
+    if args.mode == 'short' and reference_text is None:
+        first = original_short_rows[0] if original_short_rows else {}
+        if first.get('code') and not any(row.get('shadow') for row in original_short_rows):
+            briefing_text = _short_briefing(recommendations)
+        else:
+            reason = first.get('skip_reason') or first.get('shadow_reason') or '本次无达标短线推荐。'
+            reference_text = briefing_text = short_reference(reason, beijing_now())
+            recommendations = [{'skip_reason': reason}]
     if args.mode == 'short' and recommendations and recommendations[0].get('code'):
         from core.data_quality_monitor import DataQualityMonitor
         from core.trading_calendar import beijing_now

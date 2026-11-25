@@ -1,11 +1,7 @@
 """Audit legacy daily factor calculations as a retrospective diagnostic."""
 import argparse
 import json
-import shutil
-import sqlite3
 import sys
-import tempfile
-from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +10,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 from core.trading_calendar import beijing_now, cached_trading_days_readonly
 
 
@@ -53,29 +50,10 @@ def build_decomp_panel(db_path, start_date: str, end_date: str) -> pd.DataFrame:
     sessions = cached_trading_days_readonly(lookback, lookforward)
     if sessions is None or len(sessions) == 0:
         raise ValueError('只读日历未覆盖研究区间')
-    source = Path(db_path).resolve()
-    journal = source.with_name(source.name + '-wal')
-
-    def signature(path):
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            return None
-        return stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-    # Even mode=ro can create WAL sidecars. Open SQLite only in the temporary directory.
-    before = (signature(source), signature(journal))
-    with tempfile.TemporaryDirectory(prefix='v5-daily-proxy-') as directory:
-        copy = Path(directory) / source.name
-        shutil.copyfile(source, copy)
-        if before[1] is not None:
-            shutil.copyfile(journal, copy.with_name(journal.name))
-        if before != (signature(source), signature(journal)):
-            raise ValueError('源缓存或 WAL 在复制期间变化，请使用稳定的备份重试')
-        with closing(sqlite3.connect(copy.as_uri() + '?mode=ro', uri=True)) as conn:
-            bars = pd.read_sql_query('''SELECT code,date,open,close,volume FROM kline_cache
-                                        WHERE date>=? AND date<=?''', conn,
-                                     params=(lookback.isoformat(), lookforward.isoformat()))
+    with sqlite_read_snapshot(db_path) as conn:
+        bars = pd.read_sql_query('''SELECT code,date,open,close,volume FROM kline_cache
+                                    WHERE date>=? AND date<=?''', conn,
+                                 params=(lookback.isoformat(), lookforward.isoformat()))
     panel = daily_proxy_panel(bars, sessions)
     return panel.loc[panel['date'].between(start, end)].dropna(
         subset=['overnight_20', 'intraday_20', 'total_20', 'fwd_return']).reset_index(drop=True)

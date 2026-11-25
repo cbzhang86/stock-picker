@@ -21,13 +21,8 @@
 - **因子口径对齐实盘**：momentum 用横截面 RPS 排位（不是原始涨幅）、
   capital_flow 用当日横截面百分位、volume_price 用与 factor_library 相同的
   量比映射函数 —— 避免"回测算 A 口径、实盘用 B 口径"的错位
-- **收益口径（重要：与实盘执行存在已知差异，勿混用）**：
-  主口径 `open_t1 → close_t1`（尾盘选股 → **T+1 开盘买入** → 当日收盘卖出）。
-  ⚠️ 该口径**不等于**实盘执行方式：实盘是**尾盘（14:50）买入**，两者相差一个
-  **隔夜跳空（close_t0 → open_t1，实测均值 −0.21%/笔，t=−1.14 不显著但方向为负）**；
-  即回测数字对应的是"次日开盘买入"策略，对"尾盘买入"实盘存在系统性偏差
-  （2026-09-18 全项目审查 P1-1 更正，原文误称"与实盘成交一致"）。
-  同时输出 `close_t0 → open_t1` 隔夜口径做对照。
+- **收益口径**：默认用 T 日收盘至下一交易日收盘的成本假设代理。另列次日开盘至收盘的
+  日内价格变化和隔夜跳空作为诊断。14:50 买入、次日卖出的可执行性由 V5 研究账本验证。
 - **时间切分**：按日期排序切 train/test，只用训练集挑因子、在测试集上报 IC
 - **每日横截面 IC**：先在每个交易日内部算 Spearman 相关，得到 IC 时间序列，
   再对序列求均值/标准差 → ICIR、t 值。这比把全部日期池化算一个相关系数
@@ -37,7 +32,7 @@
 输出用途
 --------
 - 判断每个因子是真有效、噪声还是反向
-- 为权重校准（scripts/calibrate_weights.py）提供可信的 IC 输入
+- 检查日频代理口径下的因子关系，供进一步研究
 
 用法：
     validator = OOSValidator()
@@ -53,6 +48,8 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+
+from core.trading_calendar import cached_trading_days_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -82,17 +79,17 @@ STAMP_DUTY = _cost['stamp_duty']     # 印花税，仅卖出收取
 TRANSFER_FEE = _cost['transfer_fee']  # 过户费，买卖双向
 
 # 收益口径列
-RET_HOLD1D = 'ret_hold1d'       # close_t0 → close_t1（尾盘买入、持有 1 天，默认口径）
+RET_HOLD1D = 'ret_hold1d'       # close_t0 → close_t1（收盘到收盘代理）
 RET_HOLD3D = 'ret_hold3d'       # close_t0 → close_t3（IC 衰减曲线用，2026-09-05）
 RET_HOLD5D = 'ret_hold5d'       # close_t0 → close_t5（同上）
 RET_INTRADAY = 'ret_intraday'   # open_t1 → close_t1（次日开盘买 → 收盘卖）
 RET_OVERNIGHT = 'ret_overnight'  # close_t0 → open_t1（隔夜跳空，旧 kfactor 口径）
 
 RET_LABELS = {
-    RET_HOLD1D: '尾盘买入→T+1收盘卖（持有完整1天，扣滑点佣金）',
-    RET_HOLD3D: '尾盘买入→T+3收盘卖（IC衰减分析用）',
-    RET_HOLD5D: '尾盘买入→T+5收盘卖（IC衰减分析用）',
-    RET_INTRADAY: 'T+1开盘买→T+1收盘卖（只吃日内，扣滑点佣金）',
+    RET_HOLD1D: 'T日收盘→T+1收盘（日线代理，含成本假设）',
+    RET_HOLD3D: 'T日收盘→T+3收盘（日线代理，供 IC 衰减诊断）',
+    RET_HOLD5D: 'T日收盘→T+5收盘（日线代理，供 IC 衰减诊断）',
+    RET_INTRADAY: 'T+1开盘→T+1收盘（日内价格代理，含成本假设）',
     RET_OVERNIGHT: 'T日收盘→T+1开盘（只吃隔夜跳空，旧kfactor口径）',
 }
 
@@ -132,7 +129,10 @@ class OOSValidator:
             logger.warning("K线数据为空，无法构造面板")
             return pd.DataFrame()
 
-        df = self._compute_forward_returns(df)
+        sessions = cached_trading_days_readonly(df['date'].min(), df['date'].max())
+        if not sessions:
+            raise ValueError('日线代理研究区间缺少已核验交易日历')
+        df = self._compute_forward_returns(df, sessions)
         df = self._compute_kline_factors(df, factors)
         df = self._attach_snapshot_factors(df, start_date, end_date, factors)
 
@@ -198,35 +198,34 @@ class OOSValidator:
         return df
 
     @staticmethod
-    def _compute_forward_returns(df: pd.DataFrame) -> pd.DataFrame:
-        """
-        T+1 收益（三种口径）
-
-        为什么必须同时看三种：这是本模块最关键的发现（2026-09-05）。
-        同一个因子在不同口径下 IC 符号都可能翻转 —— 只用一种口径下结论，
-        等于把"成交假设"这个错误来源隐藏起来。
-
-        ① ret_hold1d（默认）：T 日尾盘买入 → T+1 收盘卖出，持有完整一天。
-          这才是"尾盘选股策略"的原意：14:50 选出来，尾盘就该买。
-        ② ret_intraday：T+1 开盘买 → T+1 收盘卖，只吃日内。
-          backtest_engine._calculate_results 用的就是这个口径 —— 它隐含假设
-          "选出来后等到次日开盘才买"，与尾盘策略的初衷是矛盾的。
-        ③ ret_overnight：T 日收盘 → T+1 开盘，只吃隔夜跳空。
-          旧 kfactor 回测用的口径，与实盘持仓收益同样不是一回事。
-
-        三者关系（毛收益近似）：hold1d ≈ overnight + intraday
-        """
+    def _compute_forward_returns(df: pd.DataFrame, sessions) -> pd.DataFrame:
+        """Form daily-bar proxies only from the stated exchange-session horizon."""
+        session_dates = pd.DatetimeIndex(sessions)
+        if session_dates.empty or session_dates.has_duplicates or not session_dates.is_monotonic_increasing:
+            raise ValueError('日线代理交易日历无效')
+        df = df.copy()
         g = df.groupby('code', sort=False)
+        session_index = pd.to_datetime(df['date']).map(dict(zip(session_dates, range(len(session_dates)))))
+        by_symbol = session_index.groupby(df['code'], sort=False)
+
+        def valid_horizon(n):
+            return ((by_symbol.shift(-n) - session_index).eq(n) &
+                    df['volume'].gt(0) & g['volume'].shift(-n).gt(0))
+
+        next_session = valid_horizon(1)
         open_t1 = g['open'].shift(-1)
         close_t1 = g['close'].shift(-1)
+        open_t1 = open_t1.where(next_session & open_t1.gt(0))
+        close_t1 = close_t1.where(next_session & close_t1.gt(0))
 
         # 成本口径（P0-C 修复后，与 backtest_engine 完全一致）：
         # 买入端 = 佣金 + 过户费；卖出端 = 佣金 + 过户费 + 印花税
         buy_fee = 1 + COMMISSION + TRANSFER_FEE
         sell_fee = 1 - COMMISSION - TRANSFER_FEE - STAMP_DUTY
 
-        # ① 持有完整一天：尾盘以收盘价买入 → T+1 收盘卖出
-        buy_c = df['close'] * (1 + SLIPPAGE) * buy_fee
+        # ① T 日收盘至 T+1 收盘的价格代理
+        current_close = df['close'].where(df['close'].gt(0))
+        buy_c = current_close * (1 + SLIPPAGE) * buy_fee
         sell_c = close_t1 * (1 - SLIPPAGE) * sell_fee
         df[RET_HOLD1D] = (sell_c / buy_c - 1) * 100
 
@@ -235,18 +234,14 @@ class OOSValidator:
         df[RET_INTRADAY] = (sell_c / buy_o - 1) * 100
 
         # ③ 只吃隔夜：T 日收盘 → T+1 开盘（不扣成本，裸跳空）
-        df[RET_OVERNIGHT] = (open_t1 / df['close'] - 1) * 100
+        df[RET_OVERNIGHT] = (open_t1 / current_close - 1) * 100
 
         # ④⑤ 多日持有（2026-09-05 架构对标 #4：IC 衰减曲线——决定持仓期设计）
         for n, col in ((3, RET_HOLD3D), (5, RET_HOLD5D)):
             close_tn = g['close'].shift(-n)
+            close_tn = close_tn.where(valid_horizon(n) & close_tn.gt(0))
             sell_n = close_tn * (1 - SLIPPAGE) * sell_fee
-            df[col] = (sell_n / (df['close'] * (1 + SLIPPAGE) * buy_fee) - 1) * 100
-            df.loc[close_tn <= 0, col] = np.nan
-
-        # 剔除次日无成交的行（一字板/停牌）
-        df.loc[open_t1 <= 0, [RET_INTRADAY, RET_OVERNIGHT]] = np.nan
-        df.loc[close_t1 <= 0, RET_HOLD1D] = np.nan
+            df[col] = (sell_n / buy_c - 1) * 100
         return df
 
     def _compute_kline_factors(self, df: pd.DataFrame,

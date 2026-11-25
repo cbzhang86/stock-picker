@@ -69,6 +69,7 @@ class ShortDeliveryTests(unittest.TestCase):
                                                    CHILD_RESULT_PREFIX + json.dumps(formal) + '\n'), returncode=0)
         console = io.StringIO()
         with patch.object(daily_job, 'PROJECT_ROOT', str(self.root)), \
+             patch.object(daily_job, 'LOG_DIR', str(self.root / 'logs')), \
              patch.object(daily_job, '_log_path', return_value=None), patch.object(daily_job, '_precheck_quota'), \
              patch.object(daily_job, '_beijing_now', side_effect=[self.started, self.finished]), \
              patch.object(daily_job.subprocess, 'Popen', return_value=mock_process), patch('threading.Timer'), \
@@ -83,6 +84,30 @@ class ShortDeliveryTests(unittest.TestCase):
         self.assertIn('交付前已过有效期', result['briefing_text'])
         self.assertEqual(Path(formal['briefing_path']).read_text(encoding='utf-8'), '# 本次简报\n')
 
+    def test_default_eod_validates_child_result_and_records_local_only_handoff(self):
+        reference = self.record('short_20261120_attempt_151005000000_briefing.md')
+        log_dir = self.root / 'logs'
+        console = io.StringIO()
+
+        def child(script, args, *, output_sink):
+            output_sink('误引旧文件 short_20261119_briefing.md\n')
+            output_sink(CHILD_RESULT_PREFIX + json.dumps(reference) + '\n')
+            return 0
+
+        with patch.object(daily_job, 'PROJECT_ROOT', str(self.root)), patch.object(daily_job, 'LOG_DIR', str(log_dir)), \
+             patch.object(daily_job, '_precheck_quota'), patch.object(daily_job, '_run', side_effect=child), \
+             patch.object(daily_job, '_beijing_now', side_effect=[self.started, self.finished]), \
+             patch('core.trading_calendar.is_trading_day_readonly', return_value=True), redirect_stdout(console):
+            self.assertEqual(daily_job._run_eod(), 0)
+        text = console.getvalue()
+        self.assertNotIn('short_20261119', text)
+        self.assertTrue(text.startswith('# 本次简报\n'))
+        local = (log_dir / 'daily_job_20261120.log').read_text(encoding='utf-8')
+        receipt = json.loads(local.removeprefix('V5_LOCAL_HANDOFF '))
+        self.assertNotIn('briefing_text', receipt)
+        self.assertEqual(receipt['briefing_sha256'], reference['briefing_sha256'])
+        self.assertEqual(receipt['status'], 'reference')
+
     def test_formal_quote_expiry_can_be_earlier_than_auction(self):
         start = datetime(2026, 11, 20, 14, 50)
         formal = self.record('short_20261120_briefing.md', start+timedelta(seconds=20), 'formal', '20261120144900')
@@ -93,6 +118,25 @@ class ShortDeliveryTests(unittest.TestCase):
                                           finished_at=start+timedelta(minutes=1))
         self.assertEqual(at_expiry['status'], 'formal_expired')
         self.assertIsNone(at_expiry['briefing_path'])
+
+    def test_formal_expires_while_parent_reads_and_hashes_file(self):
+        start = datetime(2026, 11, 20, 14, 50)
+        finish = start + timedelta(seconds=25)
+        at_expiry = start + timedelta(minutes=1)
+        formal = self.record('short_20261120_briefing.md', start + timedelta(seconds=20), 'formal', '20261120144900')
+        process = MagicMock(stdout=io.StringIO(CHILD_RESULT_PREFIX + json.dumps(formal) + '\n'), returncode=0)
+        console = io.StringIO()
+        with patch.object(daily_job, 'PROJECT_ROOT', str(self.root)), \
+             patch.object(daily_job, 'LOG_DIR', str(self.root / 'logs')), \
+             patch.object(daily_job, '_log_path', return_value=None), patch.object(daily_job, '_precheck_quota'), \
+             patch.object(daily_job, '_beijing_now', side_effect=[start, finish, at_expiry]), \
+             patch.object(daily_job.subprocess, 'Popen', return_value=process), patch('threading.Timer'), \
+             patch('core.trading_calendar.is_trading_day_readonly', return_value=True), redirect_stdout(console):
+            self.assertEqual(daily_job._run_eod(host_briefing=True), 0)
+        result = json.loads(console.getvalue().removeprefix(HOST_BRIEFING_PREFIX))
+        self.assertEqual(result['status'], 'reference')
+        self.assertIsNone(result['valid_until_beijing'])
+        self.assertNotIn('# 本次简报', result['briefing_text'])
 
     def test_same_day_artifact_outside_output_folder_is_rejected(self):
         record = self.record('short_20261120_attempt_151005000000_briefing.md')

@@ -89,14 +89,16 @@ class SchedulerLockTests(unittest.TestCase):
 
     def test_trading_day_eod_launches_with_normal_watchdog_even_after_close(self):
         from scripts import daily_job
+        from unittest.mock import ANY
         for hour, minute in ((15, 11), (14, 55), (11, 29)):
             with self.subTest(hour=hour, minute=minute), \
                  patch.object(daily_job, '_beijing_now', return_value=datetime(2026, 11, 10, hour, minute)), \
                  patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
                  patch.object(daily_job, '_precheck_quota'), \
                  patch.object(daily_job, '_run', return_value=0) as run:
-                self.assertEqual(daily_job._run_eod(), 0)
-                run.assert_called_once_with('eod_stock_picker.py', ['--mode', 'short'])
+                # A child exit code of zero alone is insufficient for delivery.
+                self.assertEqual(daily_job._run_eod(), 1)
+                run.assert_called_once_with('eod_stock_picker.py', ['--mode', 'short'], output_sink=ANY)
 
     def test_trading_day_auto_does_not_run_maintenance(self):
         from scripts import daily_job
