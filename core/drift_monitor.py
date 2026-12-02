@@ -90,6 +90,7 @@ class DriftMonitor:
     def __init__(self, db_path: str = None, baseline_days: int = 60,
                  recent_days: int = 20, sample_db_path: str = None,
                  prefer_daily_samples: bool = True):
+        explicit_predictions_db = db_path is not None
         self.db_path = db_path or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             'data', 'db', 'predictions.db')
@@ -100,10 +101,19 @@ class DriftMonitor:
         # （factor_daily.db::drift_daily_sample，每个交易日一行、与是否推荐解耦）。
         # 该表样本充足时**优先**使用（覆盖率≈100%，消除幸存者偏差）；
         # 表不存在/样本不足时自动回退到 predictions 口径（零行为回归）。
-        self.sample_db_path = sample_db_path or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            'data', 'cache', 'factor_daily.db')
-        self.prefer_daily_samples = prefer_daily_samples
+        # An explicitly supplied predictions database defines an isolated
+        # research/test universe. Do not silently combine it with the
+        # project's default factor_daily.db; callers that intend a paired
+        # sample line must pass sample_db_path explicitly.
+        if sample_db_path is not None:
+            self.sample_db_path = sample_db_path
+        elif explicit_predictions_db:
+            self.sample_db_path = None
+        else:
+            self.sample_db_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                'data', 'cache', 'factor_daily.db')
+        self.prefer_daily_samples = bool(prefer_daily_samples and self.sample_db_path)
 
     def _load_daily_returns(self) -> List[Dict]:
         """按日聚合的推荐 t1_return（百分数），时间升序。

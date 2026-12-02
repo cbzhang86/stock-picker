@@ -184,6 +184,13 @@ class TestD1DriftMonitorPrefersSamples(unittest.TestCase):
                                 '有日度样本时不得因 predictions 为空而判 NO_SAMPLE')
             self.assertIn('候选池日度线', r['note'])
 
+    def test_explicit_predictions_db_does_not_mix_default_sample_db(self):
+        from core.drift_monitor import DriftMonitor
+        with tempfile.TemporaryDirectory() as tmp:
+            dm = DriftMonitor(db_path=os.path.join(tmp, 'isolated.db'))
+            self.assertIsNone(dm.sample_db_path)
+            self.assertFalse(dm.prefer_daily_samples)
+
     def test_falls_back_when_samples_insufficient(self):
         from core.drift_monitor import DriftMonitor
         with tempfile.TemporaryDirectory() as tmp:

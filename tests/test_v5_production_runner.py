@@ -31,17 +31,23 @@ class ProductionRunnerTests(unittest.TestCase):
         path.write_text('# reference\n', encoding='utf-8')
         return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def test_before_window_is_recorded_and_child_not_launched(self):
+    def test_before_window_runs_and_returns_reference_briefing(self):
+        path, digest = self._briefing()
+        payload = {'version': 1, 'status': 'reference', 'briefing_path': str(path),
+                   'briefing_sha256': digest}
+        proc = MagicMock(returncode=0, stdout=HOST_BRIEFING_PREFIX + json.dumps(payload) + '\n', stderr='')
+        times = iter([datetime(2026, 12, 2, 9, 15), datetime(2026, 12, 2, 9, 16)])
         with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
-             patch('scripts.run_v5_production.subprocess.run') as child:
+             patch('scripts.run_v5_production.subprocess.run', return_value=proc) as child:
             code, row = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
-                                       now_fn=lambda: datetime(2026, 12, 2, 9, 15))
-        self.assertEqual(code, 4)
-        self.assertEqual(row['outcome'], 'too_early')
-        child.assert_not_called()
+                                       now_fn=lambda: next(times))
+        self.assertEqual(code, 0)
+        self.assertEqual(row['outcome'], 'briefing_ready')
+        self.assertEqual(row['host_status'], 'reference')
+        child.assert_called_once()
         stored, errors = load_receipts(self.receipts)
         self.assertFalse(errors)
-        self.assertEqual(stored[0]['outcome'], 'too_early')
+        self.assertEqual(stored[0]['outcome'], 'briefing_ready')
 
     def test_late_reference_is_success_and_duplicate_is_suppressed(self):
         path, digest = self._briefing()

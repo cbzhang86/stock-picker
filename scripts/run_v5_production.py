@@ -1,10 +1,9 @@
 """Run one auditable local V5 production cycle.
 
 This wrapper is the supported Windows Task Scheduler entry point.  It never
-places orders or sends messages.  A late same-day start is allowed and should
-produce a clearly labelled reference briefing; a trading-day start before
-14:45 is rejected so a missed prior trigger cannot masquerade as tail-session
-output on the following morning.
+places orders or sends messages.  A same-day start is allowed at any time. The
+child process labels runs outside the formal tail-session decision window as a
+reference briefing, so availability is not confused with a tradable signal.
 """
 from __future__ import annotations
 
@@ -15,7 +14,7 @@ import socket
 import subprocess
 import sys
 import uuid
-from datetime import date, datetime, time
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,13 +98,6 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
                      'finished_at_beijing': now_fn().isoformat()}
             write_receipt(receipts_dir, final)
             return 3, final
-        if trading_day and now.time() < time(14, 45):
-            final = {**base, 'phase': 'finished', 'outcome': 'too_early', 'exit_code': 4,
-                     'reason': 'trading_day_before_1445',
-                     'finished_at_beijing': now_fn().isoformat()}
-            write_receipt(receipts_dir, final)
-            return 4, final
-
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f'v5_production_{scheduled_date:%Y%m%d}_{run_id}.log'
         command = [sys.executable, '-u', str(root / 'scripts' / 'daily_job.py'),
