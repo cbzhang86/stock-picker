@@ -1,0 +1,63 @@
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+from core.tail_shadow_audit_v5 import audit_tail_shadow_collection
+from core.tail_shadow_v5 import record_tail_shadow
+from scripts.collect_intraday_quotes import store_snapshot
+
+
+class TailShadowAuditTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.intraday = root / 'quotes.db'
+        self.shadow = root / 'shadow.db'
+        self.at = datetime(2026, 12, 3, 14, 50, 2)
+        self.frame = pd.DataFrame([
+            {'code': '000001', 'quote_time': '20261203145000',
+             'quote_received_at': '2026-12-03T14:50:01', 'price': 10,
+             'high': 10.1, 'low': 9.5, 'pct_chg': 2, 'volume': 100,
+             'amount': 1000, 'bid1_price': 9.99, 'bid1_qty_raw': 1,
+             'ask1_price': 10.01, 'ask1_qty_raw': 2},
+            {'code': '000002', 'quote_time': '20261203145000',
+             'quote_received_at': '2026-12-03T14:50:01', 'price': 9.6,
+             'high': 10.2, 'low': 9.5, 'pct_chg': -2, 'volume': 100,
+             'amount': 1000, 'bid1_price': 9.59, 'bid1_qty_raw': 1,
+             'ask1_price': 9.61, 'ask1_qty_raw': 2},
+        ])
+        self.frame.attrs['expected_codes'] = 2
+
+    def _snapshot(self, eligible=True):
+        store_snapshot(self.intraday, self.frame, self.at,
+                       universe_snapshot={'codes': ['000001', '000002'],
+                           'snapshot_id': 'u1',
+                           'observed_at': datetime(2026, 12, 3, 14, 30),
+                           'source': 'test'}, scheduler_run_id='run-1',
+                       decision_eligible=eligible, require_row_receipts=True)
+
+    def test_verified_shadow_collection(self):
+        self._snapshot()
+        record_tail_shadow(self.shadow, self.frame, self.at,
+                           scheduler_run_id='run-1', snapshot_received_at=self.at)
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(result['score_rows'], 4)
+
+    def test_ineligible_snapshot_does_not_require_shadow(self):
+        self._snapshot(eligible=False)
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'not_applicable')
+
+    def test_missing_shadow_fails_visible(self):
+        self._snapshot()
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'shadow_database_unavailable')
+
+
+if __name__ == '__main__':
+    unittest.main()

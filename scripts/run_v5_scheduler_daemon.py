@@ -99,7 +99,8 @@ def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
         from scripts.audit_v5_production_acceptance import audit_production_acceptance
         audit_fn = audit_production_acceptance
     report = audit_fn(receipts_dir, Path(root) / 'data' / 'cache' / 'intraday_quotes_v5.db',
-                      day, day, minimum_trading_days=1)
+                      day, day, minimum_trading_days=1,
+                      shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db')
     _atomic_json(path, report)
     return {key: report.get(key) for key in
             ('reference_service_ready', 'formal_data_ready', 'model_ready', 'production_ready')}

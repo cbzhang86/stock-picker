@@ -135,7 +135,7 @@ def _model_evidence(path, *, minimum_oos_days):
 def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 minimum_trading_days=5, minimum_oos_days=60,
                                 min_fresh_coverage=0.98, max_age_seconds=120,
-                                model_evidence_path=None, trading_day_fn=None,
+                                model_evidence_path=None, shadow_db=None, trading_day_fn=None,
                                 model_gate_reasons=None):
     if not 0 < min_fresh_coverage <= 1 or max_age_seconds <= 0:
         raise ValueError('快照覆盖率或时效阈值无效')
@@ -167,6 +167,14 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                       'fresh_coverage': None} for day in days]
     formal_data_ready = (len(days) >= minimum_trading_days and not unknown and not receipt_errors
                          and not snapshot_errors and all(row['status'] == 'verified' for row in snapshots))
+    shadow_days = []
+    if shadow_db is not None:
+        from core.tail_shadow_audit_v5 import audit_tail_shadow_collection
+        for day in days:
+            receipt = successes.get(day.isoformat())
+            row = ({'status': 'receipt_missing'} if receipt is None else
+                   audit_tail_shadow_collection(intraday_db, shadow_db, receipt['run_id']))
+            shadow_days.append({'date': day.isoformat(), **row})
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:
@@ -181,6 +189,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             'production_ready': formal_data_ready and model_ready,
             'scheduler': scheduler, 'snapshot_days': snapshots,
             'snapshot_errors': snapshot_errors, 'calendar_unknown_days': unknown,
+            'shadow_research_days': shadow_days,
             'model_gate_reasons': list(model_gate_reasons),
             'model_evidence_reasons': evidence_reasons,
             'model_evidence_summary': evidence,
@@ -197,6 +206,8 @@ def main():
     parser.add_argument('--intraday-db', type=Path,
                         default=ROOT / 'data' / 'cache' / 'intraday_quotes_v5.db')
     parser.add_argument('--model-evidence', type=Path)
+    parser.add_argument('--shadow-db', type=Path,
+                        default=ROOT / 'data' / 'cache' / 'tail_shadow_v5.db')
     parser.add_argument('--minimum-trading-days', type=int, default=5)
     parser.add_argument('--minimum-oos-days', type=int, default=60)
     parser.add_argument('--min-fresh-coverage', type=float, default=0.98)
@@ -208,7 +219,8 @@ def main():
         minimum_oos_days=args.minimum_oos_days,
         min_fresh_coverage=args.min_fresh_coverage,
         max_age_seconds=args.max_age_seconds,
-        model_evidence_path=args.model_evidence)
+        model_evidence_path=args.model_evidence,
+        shadow_db=args.shadow_db)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['production_ready'] else 1
 
