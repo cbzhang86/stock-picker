@@ -4,6 +4,7 @@ This does not generate recommendations or orders. Data is stored in a new,
 separate database; no historical data is synthesized.
 """
 import argparse
+import math
 import os
 import sqlite3
 import sys
@@ -36,6 +37,15 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
         raise ValueError('调度运行标识无效')
     if decision_eligible is not None and type(decision_eligible) is not bool:
         raise ValueError('决策时点资格必须为布尔值或空')
+    def optional_number(value, label):
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'{label} 无法转换为数值') from exc
+        return number if math.isfinite(number) else None
+
     records = []
     has_row_receipts = 'quote_received_at' in frame.columns
     if require_row_receipts and not has_row_receipts:
@@ -49,8 +59,19 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
         if row_at.tzinfo is not None or row_at.date() != received_at.date() or row_at > received_at:
             raise ValueError('行情逐批接收时间晚于快照或跨日')
         records.append((received_at.isoformat(), str(r.code).zfill(6), str(r.quote_time),
-                        row_received, float(r.price), float(r.volume), float(r.amount),
-                        r.bid1_price, r.bid1_qty_raw, r.ask1_price, r.ask1_qty_raw))
+                        row_received, str(getattr(r, 'name', '') or ''),
+                        float(r.price), optional_number(getattr(r, 'pre_close', None), '昨收'),
+                        optional_number(getattr(r, 'open', None), '开盘价'),
+                        optional_number(getattr(r, 'high', None), '最高价'),
+                        optional_number(getattr(r, 'low', None), '最低价'),
+                        float(r.volume), float(r.amount),
+                        optional_number(getattr(r, 'pct_chg', None), '涨跌幅'),
+                        optional_number(getattr(r, 'turnover', None), '换手率'),
+                        optional_number(getattr(r, 'volume_ratio', None), '量比'),
+                        optional_number(r.bid1_price, '买一价'),
+                        optional_number(r.bid1_qty_raw, '买一量'),
+                        optional_number(r.ask1_price, '卖一价'),
+                        optional_number(r.ask1_qty_raw, '卖一量')))
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -63,7 +84,9 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
             scheduler_run_id TEXT, decision_eligible INTEGER)''')
         conn.execute('''CREATE TABLE IF NOT EXISTS intraday_quotes_v5 (
             received_at TEXT NOT NULL, code TEXT NOT NULL, source_time TEXT NOT NULL,
-            quote_received_at TEXT, price REAL NOT NULL, volume REAL NOT NULL, amount REAL NOT NULL,
+            quote_received_at TEXT, name TEXT, price REAL NOT NULL, pre_close REAL,
+            open REAL, high REAL, low REAL, volume REAL NOT NULL, amount REAL NOT NULL,
+            pct_chg REAL, turnover REAL, volume_ratio REAL,
             bid1_price REAL, bid1_qty_raw REAL, ask1_price REAL, ask1_qty_raw REAL,
             PRIMARY KEY(received_at,code))''')
         snapshot_columns = {row[1] for row in conn.execute('PRAGMA table_info(intraday_snapshots_v5)')}
@@ -74,6 +97,12 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
             conn.execute('ALTER TABLE intraday_snapshots_v5 ADD COLUMN decision_eligible INTEGER')
         if 'quote_received_at' not in quote_columns:
             conn.execute('ALTER TABLE intraday_quotes_v5 ADD COLUMN quote_received_at TEXT')
+        for column, kind in (
+                ('name', 'TEXT'), ('pre_close', 'REAL'), ('open', 'REAL'),
+                ('high', 'REAL'), ('low', 'REAL'), ('pct_chg', 'REAL'),
+                ('turnover', 'REAL'), ('volume_ratio', 'REAL')):
+            if column not in quote_columns:
+                conn.execute(f'ALTER TABLE intraday_quotes_v5 ADD COLUMN {column} {kind}')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_intraday_v5_code_source ON intraday_quotes_v5(code,source_time,received_at)')
         conn.execute('''CREATE TABLE IF NOT EXISTS intraday_universe_refs_v5 (
             received_at TEXT PRIMARY KEY, universe_id TEXT NOT NULL,
@@ -85,8 +114,9 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
                       'source_native_unknown', 'CNY_from_10000_CNY', 'source_native_unknown',
                       scheduler_run_id, None if decision_eligible is None else int(decision_eligible)))
         conn.executemany('''INSERT INTO intraday_quotes_v5
-            (received_at,code,source_time,quote_received_at,price,volume,amount,
-             bid1_price,bid1_qty_raw,ask1_price,ask1_qty_raw) VALUES (?,?,?,?,?,?,?,?,?,?,?)''', records)
+            (received_at,code,source_time,quote_received_at,name,price,pre_close,open,high,low,
+             volume,amount,pct_chg,turnover,volume_ratio,bid1_price,bid1_qty_raw,ask1_price,ask1_qty_raw)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', records)
         if universe_snapshot is not None:
             conn.execute('INSERT INTO intraday_universe_refs_v5 VALUES (?,?,?,?)',
                          (received_at.isoformat(), universe_snapshot['snapshot_id'],

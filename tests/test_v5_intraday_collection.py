@@ -45,6 +45,46 @@ class IntradayCollectionTests(unittest.TestCase):
             self.assertEqual(observed.iloc[0]['amount_unit'], 'CNY_from_10000_CNY')
             self.assertEqual(observed.iloc[0]['received_at'], '2026-11-10T14:49:04')
 
+    def test_forward_research_features_are_preserved_without_imputation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / 'features.db')
+            frame = pd.DataFrame([{'code': '000001', 'name': '平安银行',
+                                   'quote_time': '20261110144900',
+                                   'quote_received_at': '2026-11-10T14:49:04',
+                                   'price': 10, 'pre_close': 9.8, 'open': 9.9,
+                                   'high': 10.1, 'low': 9.7, 'pct_chg': 2.04,
+                                   'volume': 100, 'amount': 100000, 'turnover': 1.2,
+                                   'volume_ratio': None, 'bid1_price': 9.99,
+                                   'bid1_qty_raw': 12, 'ask1_price': 10.01,
+                                   'ask1_qty_raw': 20}])
+            frame.attrs['expected_codes'] = 1
+            store_snapshot(path, frame, datetime(2026, 11, 10, 14, 49, 5))
+            with closing(sqlite3.connect(path)) as conn:
+                row = conn.execute('''SELECT name,pre_close,open,high,low,pct_chg,
+                                      turnover,volume_ratio FROM intraday_quotes_v5''').fetchone()
+            self.assertEqual(row[:7], ('平安银行', 9.8, 9.9, 10.1, 9.7, 2.04, 1.2))
+            self.assertIsNone(row[7])
+
+    def test_existing_quote_schema_is_migrated_additively(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / 'legacy.db')
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute('''CREATE TABLE intraday_quotes_v5 (
+                    received_at TEXT NOT NULL, code TEXT NOT NULL, source_time TEXT NOT NULL,
+                    quote_received_at TEXT, price REAL NOT NULL, volume REAL NOT NULL,
+                    amount REAL NOT NULL, bid1_price REAL, bid1_qty_raw REAL,
+                    ask1_price REAL, ask1_qty_raw REAL, PRIMARY KEY(received_at,code))''')
+            frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261110144900',
+                                   'price': 10, 'volume': 100, 'amount': 100000,
+                                   'bid1_price': 9.99, 'bid1_qty_raw': 12,
+                                   'ask1_price': 10.01, 'ask1_qty_raw': 20}])
+            frame.attrs['expected_codes'] = 1
+            store_snapshot(path, frame, datetime(2026, 11, 10, 14, 49, 5))
+            with closing(sqlite3.connect(path)) as conn:
+                columns = {row[1] for row in conn.execute('PRAGMA table_info(intraday_quotes_v5)')}
+                self.assertTrue({'name', 'pre_close', 'open', 'high', 'low', 'pct_chg',
+                                 'turnover', 'volume_ratio'} <= columns)
+
     def test_missing_history_does_not_create_database(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'missing.db'
