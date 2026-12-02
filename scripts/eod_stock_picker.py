@@ -33,7 +33,8 @@ if sys.platform == 'win32':
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 # 添加项目根目录到路径
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
 
 import yaml
 
@@ -55,6 +56,59 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+
+def _persist_scheduler_snapshot(strategy, recommendations):
+    """Persist the exact full-market snapshot used by a scheduled V5 run.
+
+    Manual and test invocations remain side-effect free unless the audited
+    production runner supplied its run id.  Failure blocks formal output but
+    still permits a reference briefing.
+    """
+    run_id = os.environ.get('V5_SCHEDULER_RUN_ID')
+    if not run_id:
+        return recommendations
+    frame = getattr(strategy, '_last_quote_snapshot', None)
+    received = getattr(strategy, '_last_quote_completed_at', None)
+    scheduled = os.environ.get('V5_SCHEDULED_DATE')
+    try:
+        if frame is None or frame.empty or received is None:
+            raise ValueError('生产运行没有完整行情快照')
+        if scheduled != received.date().isoformat():
+            raise ValueError('生产快照与排程日期不一致')
+        import pandas as pd
+        observed = pd.Timestamp(frame.attrs.get('universe_observed_at')).to_pydatetime()
+        universe = {'codes': frame['code'].astype(str).str.zfill(6).tolist(),
+                    'snapshot_id': frame.attrs.get('universe_snapshot_id'),
+                    'observed_at': observed, 'source': frame.attrs.get('universe_source')}
+        from core.data_quality_monitor import DataQualityMonitor
+        provenance_reason = DataQualityMonitor.universe_provenance_reason(frame)
+        _, freshness_reason = DataQualityMonitor.fresh_quotes(frame, received)
+        eligibility_reason = provenance_reason or freshness_reason
+        decision_eligible = _short_formal_window(received) and eligibility_reason is None
+        if not _short_formal_window(received):
+            eligibility_reason = '快照完成时已不在正式尾盘窗口'
+        from scripts.collect_intraday_quotes import store_snapshot
+        path = os.environ.get('V5_INTRADAY_DB') or os.path.join(
+            PROJECT_ROOT, 'data', 'cache', 'intraday_quotes_v5.db')
+        count = store_snapshot(path, frame, received, universe_snapshot=universe,
+                               scheduler_run_id=run_id, decision_eligible=decision_eligible,
+                               require_row_receipts=True)
+        evidence = {'intraday_snapshot_received_at': received.isoformat(),
+                    'intraday_snapshot_rows': count, 'scheduler_run_id': run_id,
+                    'intraday_snapshot_decision_eligible': decision_eligible}
+        for recommendation in recommendations:
+            recommendation.update(evidence)
+        logger.info('已保存生产同时间行情证据: %s 行，快照 %s', count, received.isoformat())
+        if not decision_eligible and any(rec.get('code') for rec in recommendations):
+            status = recommendations[0].get('data_source_status') if recommendations else None
+            return [{'skip_reason': '生产快照不具备正式决策资格：' + str(eligibility_reason),
+                     'data_source_status': status, **evidence}]
+        return recommendations
+    except Exception as exc:
+        logger.error('生产同时间行情证据写入失败，正式推荐熔断: %s', exc)
+        status = recommendations[0].get('data_source_status') if recommendations else None
+        return [{'skip_reason': '生产快照证据熔断：' + str(exc), 'data_source_status': status}]
 
 
 def load_config(path: str = "config.yml") -> dict:
@@ -164,6 +218,7 @@ def run_short_term(config: dict, allow_non_trading_day: bool = False,
     except Exception:
         pass
     recommendations = strategy.run()
+    recommendations = _persist_scheduler_snapshot(strategy, recommendations)
     if defer_recording and recommendations:
         recommendations[0]['_reference_quotes'] = getattr(strategy, '_last_quote_snapshot', None)
     from core.trading_calendar import beijing_now

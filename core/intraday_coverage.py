@@ -32,17 +32,21 @@ def audit_snapshot_coverage(path, trading_days, *, decision_time=time(14, 50), m
                 received, source, expected, received_count = snapshots[0]
                 if not isinstance(expected, int) or expected <= 0 or not isinstance(received_count, int) or received_count < 0:
                     raise ValueError('快照股票池规模不可验证')
-                records = conn.execute('''SELECT code, source_time FROM intraday_quotes_v5
-                    WHERE received_at=?''', (received,)).fetchall()
+                columns = {r[1] for r in conn.execute('PRAGMA table_info(intraday_quotes_v5)')}
+                row_received = ('COALESCE(quote_received_at,received_at)'
+                                if 'quote_received_at' in columns else 'received_at')
+                records = conn.execute(f'''SELECT code, source_time, {row_received}
+                    FROM intraday_quotes_v5 WHERE received_at=?''', (received,)).fetchall()
                 if len(records) != received_count or len({r[0] for r in records}) != len(records) or len(records) > expected:
                     raise ValueError('快照记录与股票池规模不一致')
                 fresh = 0
-                for _, raw_time in records:
+                for _, raw_time, raw_received in records:
                     try:
                         observed = datetime.strptime(str(raw_time), '%Y%m%d%H%M%S')
+                        row_at = datetime.fromisoformat(raw_received)
                     except ValueError:
                         continue
-                    if earliest <= observed <= at and observed <= datetime.fromisoformat(received):
+                    if earliest <= observed <= at and observed <= row_at <= datetime.fromisoformat(received):
                         fresh += 1
                 row.update(snapshot_time=received, source=source, expected_codes=expected,
                            received_codes=received_count, fresh_codes=fresh, fresh_coverage=fresh / expected)

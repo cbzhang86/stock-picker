@@ -141,6 +141,8 @@ class ShortTermStrategy(BaseStrategy):
             quotes_df = self.data_engine.get_all_quotes()
         if not is_backtest:
             self._last_quote_snapshot = quotes_df
+            from core.trading_calendar import beijing_now
+            self._last_quote_completed_at = beijing_now().replace(tzinfo=None)
         self._run_timings['quotes_seconds'] = round(time.perf_counter() - self._run_started, 3)
 
         if quotes_df is None or quotes_df.empty:

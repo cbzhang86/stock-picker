@@ -155,10 +155,12 @@ class PredictionTracker:
                      rec.get('rating', ''), rec.get('price', 0), 'v1',
                      json.dumps(rec.get('breakdown', {}), ensure_ascii=False, default=str), created))
                 conn.execute('''INSERT INTO prediction_provenance_v5
-                    (prediction_id,quote_cutoff,source,created_at,quote_source_time,quote_received_at)
-                    VALUES (?,?,?,?,?,?)''',
+                    (prediction_id,quote_cutoff,source,created_at,quote_source_time,quote_received_at,
+                     scheduler_run_id,intraday_snapshot_received_at)
+                    VALUES (?,?,?,?,?,?,?,?)''',
                     (cur.lastrowid, cutoff, 'tencent_quote', created,
-                     rec.get('quote_source_time'), rec.get('quote_received_at')))
+                     rec.get('quote_source_time'), rec.get('quote_received_at'),
+                     rec.get('scheduler_run_id'), rec.get('intraday_snapshot_received_at')))
             conn.execute('INSERT INTO recommendation_outbox_v5 VALUES (?,?,?,?)',
                          (date, report_text, briefing_text, created))
             return True

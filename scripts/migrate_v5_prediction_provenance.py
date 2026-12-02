@@ -39,6 +39,10 @@ def migrate(db_path, backup_path):
             conn.execute('ALTER TABLE prediction_provenance_v5 ADD COLUMN quote_source_time TEXT')
         if 'quote_received_at' not in provenance_columns:
             conn.execute('ALTER TABLE prediction_provenance_v5 ADD COLUMN quote_received_at TEXT')
+        if 'scheduler_run_id' not in provenance_columns:
+            conn.execute('ALTER TABLE prediction_provenance_v5 ADD COLUMN scheduler_run_id TEXT')
+        if 'intraday_snapshot_received_at' not in provenance_columns:
+            conn.execute('ALTER TABLE prediction_provenance_v5 ADD COLUMN intraday_snapshot_received_at TEXT')
         conn.execute('''CREATE TABLE IF NOT EXISTS recommendation_outbox_v5 (
             date TEXT PRIMARY KEY, report_text TEXT NOT NULL,
             briefing_text TEXT NOT NULL, created_at TEXT NOT NULL)''')

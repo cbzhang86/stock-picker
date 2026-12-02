@@ -14,9 +14,11 @@ class CoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'quotes.db'
             rows = [{'code': '600000', 'quote_time': '20261110144930', 'price': 10,
+                     'quote_received_at': '2026-11-10T14:49:44',
                      'volume': 1, 'amount': 1000, 'bid1_price': 9.99,
                      'bid1_qty_raw': 1, 'ask1_price': 10, 'ask1_qty_raw': 1},
-                    {'code': '000001', 'quote_time': '20261110144000', 'price': 10,
+                    {'code': '000001', 'quote_time': '20261110144000',
+                     'quote_received_at': '2026-11-10T14:49:44', 'price': 10,
                      'volume': 1, 'amount': 1000, 'bid1_price': 9.99,
                      'bid1_qty_raw': 1, 'ask1_price': 10, 'ask1_qty_raw': 1}]
             frame = pd.DataFrame(rows)

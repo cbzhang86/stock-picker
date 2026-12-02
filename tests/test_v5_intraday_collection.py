@@ -15,6 +15,7 @@ class IntradayCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / 'quotes.db')
             frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261110144900',
+                                   'quote_received_at': '2026-11-10T14:49:04',
                                    'price': 10, 'volume': 100, 'amount': 100000,
                                    'bid1_price': 9.99, 'bid1_qty_raw': 12,
                                    'ask1_price': 10.01, 'ask1_qty_raw': 20}])
@@ -28,6 +29,8 @@ class IntradayCollectionTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as conn:
                 self.assertEqual(conn.execute('select received_at,source_time from intraday_quotes_v5').fetchone(),
                                  ('2026-11-10T14:49:05', '20261110144900'))
+                self.assertEqual(conn.execute('select quote_received_at from intraday_quotes_v5').fetchone()[0],
+                                 '2026-11-10T14:49:04')
                 self.assertEqual(conn.execute('select depth_unit from intraday_snapshots_v5').fetchone()[0], 'source_native_unknown')
                 self.assertEqual(conn.execute('select universe_id from intraday_universe_refs_v5').fetchone()[0], 'u1')
             with self.assertRaises(ValueError):
@@ -40,6 +43,7 @@ class IntradayCollectionTests(unittest.TestCase):
             self.assertEqual(len(observed), 1)
             self.assertEqual(observed.iloc[0]['amount'], 100000)
             self.assertEqual(observed.iloc[0]['amount_unit'], 'CNY_from_10000_CNY')
+            self.assertEqual(observed.iloc[0]['received_at'], '2026-11-10T14:49:04')
 
     def test_missing_history_does_not_create_database(self):
         with tempfile.TemporaryDirectory() as d:

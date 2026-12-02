@@ -14,6 +14,42 @@ from scripts.audit_v5_artifacts import audit_artifacts
 
 
 class BatchAtomicityTests(unittest.TestCase):
+    def test_artifact_audit_verifies_exact_scheduler_snapshot_link(self):
+        import pandas as pd
+        from scripts.collect_intraday_quotes import store_snapshot
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            predictions, snapshots = root / 'predictions.db', root / 'intraday.db'
+            tracker = PredictionTracker(str(predictions))
+            migrate(predictions, root / 'before.db')
+            snapshot_at = datetime(2026, 11, 10, 14, 50, 1)
+            frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261110145000',
+                                   'quote_received_at': '2026-11-10T14:50:00', 'price': 10,
+                                   'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                                   'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+            frame.attrs['expected_codes'] = 1
+            store_snapshot(snapshots, frame, snapshot_at, scheduler_run_id='run-1',
+                           decision_eligible=True, require_row_receipts=True)
+            recommendation = {'code': '000001', 'quote_cutoff': '20261110145000',
+                              'quote_source_time': '20261110145000',
+                              'quote_received_at': '2026-11-10T14:50:00',
+                              'scheduler_run_id': 'run-1',
+                              'intraday_snapshot_received_at': snapshot_at.isoformat()}
+            with patch('core.trading_calendar.beijing_now', return_value=datetime(2026, 11, 10, 14, 50, 2)):
+                tracker.log_short_batch('2026-11-10', [recommendation],
+                                        report_text='report', briefing_text='brief')
+            report, brief = root / 'report.md', root / 'brief.md'
+            report.write_text('report', encoding='utf-8')
+            brief.write_text('brief', encoding='utf-8')
+            with patch('core.trading_calendar.beijing_now', return_value=datetime(2026, 11, 10, 14, 50, 3)):
+                tracker.record_short_artifacts('2026-11-10', str(report), str(brief))
+            result = audit_artifacts(predictions, '2026-11-10', snapshots)
+            self.assertEqual(result['snapshot_evidence_check'], 'verified')
+            with closing(sqlite3.connect(snapshots)) as conn, conn:
+                conn.execute('UPDATE intraday_snapshots_v5 SET decision_eligible=0')
+            self.assertEqual(audit_artifacts(predictions, '2026-11-10', snapshots)
+                             ['snapshot_evidence_check'], 'invalid')
+
     def test_artifact_receipt_requires_both_exact_outbox_files(self):
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / 'predictions.db')
@@ -108,7 +144,9 @@ class BatchAtomicityTests(unittest.TestCase):
     def test_commit_requires_per_symbol_quote_receipt_at_or_before_commit(self):
         now = datetime(2026, 11, 10, 14, 50, 0, 123000)
         recommendation = {'code': '000001', 'quote_cutoff': '20261110144959',
-                          'quote_source_time': '20261110145000'}
+                          'quote_source_time': '20261110145000',
+                          'scheduler_run_id': 'run-1',
+                          'intraday_snapshot_received_at': '2026-11-10T14:50:00.123000'}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'predictions.db'
             tracker = PredictionTracker(str(path))
@@ -123,9 +161,11 @@ class BatchAtomicityTests(unittest.TestCase):
                     '2026-11-10', [{**recommendation, 'quote_received_at': now.isoformat()}],
                     report_text='report', briefing_text='brief', validate_at_commit=True))
             with closing(sqlite3.connect(path)) as conn:
-                self.assertEqual(conn.execute('SELECT quote_source_time,quote_received_at,created_at '
+                self.assertEqual(conn.execute('SELECT quote_source_time,quote_received_at,created_at,'
+                                              'scheduler_run_id,intraday_snapshot_received_at '
                                               'FROM prediction_provenance_v5').fetchall(),
-                                 [('20261110145000', now.isoformat(), now.isoformat(sep=' '))])
+                                 [('20261110145000', now.isoformat(), now.isoformat(sep=' '),
+                                   'run-1', '2026-11-10T14:50:00.123000')])
 
     def test_outbox_survives_report_failure_and_recovery_is_audit_only(self):
         with tempfile.TemporaryDirectory() as d:

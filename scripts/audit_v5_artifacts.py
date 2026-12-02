@@ -7,7 +7,37 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 
-def audit_artifacts(db_path, day):
+def _audit_snapshot_link(intraday_db_path, provenance):
+    if not provenance or any(not row[4] or not row[5] for row in provenance):
+        return 'missing'
+    run_ids = {row[4] for row in provenance}
+    snapshot_times = {row[5] for row in provenance}
+    if len(run_ids) != 1 or len(snapshot_times) != 1:
+        return 'invalid'
+    uri = Path(intraday_db_path).resolve().as_uri() + '?mode=ro'
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            snapshot = conn.execute('''SELECT received_codes,decision_eligible
+                FROM intraday_snapshots_v5 WHERE received_at=? AND scheduler_run_id=?''',
+                (next(iter(snapshot_times)), next(iter(run_ids)))).fetchone()
+            if snapshot is None or snapshot[1] != 1:
+                return 'invalid'
+            quote_columns = {row[1] for row in conn.execute('PRAGMA table_info(intraday_quotes_v5)')}
+            received_expr = ('COALESCE(quote_received_at,received_at)'
+                             if 'quote_received_at' in quote_columns else 'received_at')
+            rows = conn.execute(f'''SELECT code,source_time,{received_expr}
+                FROM intraday_quotes_v5 WHERE received_at=?''',
+                (next(iter(snapshot_times)),)).fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return 'invalid'
+    if len(rows) != snapshot[0]:
+        return 'invalid'
+    by_code = {row[0]: row[1:] for row in rows}
+    return ('verified' if all(by_code.get(row[0]) == (row[2], row[3]) for row in provenance)
+            else 'invalid')
+
+
+def audit_artifacts(db_path, day, intraday_db_path=None):
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError('日期须为 YYYY-MM-DD')
     uri = Path(db_path).resolve().as_uri() + '?mode=ro'
@@ -22,7 +52,9 @@ def audit_artifacts(db_path, day):
         columns = {row[1] for row in conn.execute('PRAGMA table_info(prediction_provenance_v5)')}
         timestamps = ('v.quote_source_time, v.quote_received_at'
                       if {'quote_source_time', 'quote_received_at'} <= columns else 'NULL, NULL')
-        cutoffs = conn.execute(f'''SELECT v.quote_cutoff, {timestamps} FROM predictions p
+        links = ('v.scheduler_run_id, v.intraday_snapshot_received_at'
+                 if {'scheduler_run_id', 'intraday_snapshot_received_at'} <= columns else 'NULL, NULL')
+        cutoffs = conn.execute(f'''SELECT p.code,v.quote_cutoff,{timestamps},{links} FROM predictions p
                                   LEFT JOIN prediction_provenance_v5 v ON v.prediction_id=p.id
                                   WHERE p.date=? AND p.mode='short' ''', (day,)).fetchall()
     if artifact is None:
@@ -38,7 +70,7 @@ def audit_artifacts(db_path, day):
     try:
         committed = datetime.fromisoformat(outbox[2])
         recorded = datetime.fromisoformat(artifact[4])
-        source_times = [datetime.strptime(row[0], '%Y%m%d%H%M%S') for row in cutoffs]
+        source_times = [datetime.strptime(row[1], '%Y%m%d%H%M%S') for row in cutoffs]
         if committed.tzinfo is None and recorded.tzinfo is None and source_times:
             oldest_age = max((recorded - source).total_seconds() for source in source_times)
             window = ('in_window' if committed.date().isoformat() == recorded.date().isoformat() == day and
@@ -46,19 +78,22 @@ def audit_artifacts(db_path, day):
                       all(source.date() == committed.date() and source <= committed for source in source_times) and
                       oldest_age <= 120
                       else 'outside_window_or_stale')
-            if all(row[1] and row[2] for row in cutoffs):
+            if all(row[2] and row[3] for row in cutoffs):
                 evidence = 'invalid'
-                observed = [(datetime.strptime(row[1], '%Y%m%d%H%M%S'), datetime.fromisoformat(row[2]))
+                observed = [(datetime.strptime(row[2], '%Y%m%d%H%M%S'), datetime.fromisoformat(row[3]))
                             for row in cutoffs]
                 if all(received.tzinfo is None and cutoff <= source <= received <= committed
                        for cutoff, (source, received) in zip(source_times, observed)):
                     evidence = 'verified'
     except (ValueError, TypeError, OverflowError):
         pass
+    snapshot_evidence = ('not_checked' if intraday_db_path is None
+                         else _audit_snapshot_link(intraday_db_path, cutoffs))
     return {'status': 'verified_local_files' if current == expected else 'artifact_content_changed',
             'date': day, 'committed_at': outbox[2], 'recorded_at': artifact[4],
             'report_path': artifact[0], 'briefing_path': artifact[1],
             'quote_window_check': window, 'quote_evidence_check': evidence,
+            'snapshot_evidence_check': snapshot_evidence,
             'oldest_quote_age_seconds': oldest_age}
 
 
@@ -67,9 +102,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', required=True)
     parser.add_argument('--date', required=True)
+    parser.add_argument('--intraday-db')
     args = parser.parse_args()
-    result = audit_artifacts(args.db, args.date)
+    result = audit_artifacts(args.db, args.date, args.intraday_db)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(0 if result['status'] == 'verified_local_files' and
                      result.get('quote_window_check') == 'in_window' and
-                     result.get('quote_evidence_check') == 'verified' else 1)
+                     result.get('quote_evidence_check') == 'verified' and
+                     (not args.intraday_db or result.get('snapshot_evidence_check') == 'verified') else 1)

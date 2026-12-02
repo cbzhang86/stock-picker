@@ -1,0 +1,176 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from core.scheduler_receipts_v5 import load_receipts, successful_receipt
+from reports.short_delivery import HOST_BRIEFING_PREFIX
+from scripts.audit_v5_scheduler_receipts import audit_receipts
+from scripts.run_v5_production import run_production
+from scripts.run_v5_scheduler_daemon import scheduler_decision
+from scripts.eod_stock_picker import _persist_scheduler_snapshot
+
+
+class ProductionRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / 'data' / 'cache').mkdir(parents=True)
+        (self.root / 'scripts').mkdir()
+        (self.root / 'scripts' / 'daily_job.py').write_text('', encoding='utf-8')
+        self.receipts = self.root / 'receipts'
+        self.logs = self.root / 'logs'
+
+    def _briefing(self, day='2026-12-02'):
+        path = self.root / f'short_{day.replace("-", "")}_attempt_145100000000_briefing.md'
+        path.write_text('# reference\n', encoding='utf-8')
+        return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_before_window_is_recorded_and_child_not_launched(self):
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run') as child:
+            code, row = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
+                                       now_fn=lambda: datetime(2026, 12, 2, 9, 15))
+        self.assertEqual(code, 4)
+        self.assertEqual(row['outcome'], 'too_early')
+        child.assert_not_called()
+        stored, errors = load_receipts(self.receipts)
+        self.assertFalse(errors)
+        self.assertEqual(stored[0]['outcome'], 'too_early')
+
+    def test_late_reference_is_success_and_duplicate_is_suppressed(self):
+        path, digest = self._briefing()
+        payload = {'version': 1, 'status': 'reference', 'briefing_path': str(path),
+                   'briefing_sha256': digest}
+        proc = MagicMock(returncode=0, stdout=HOST_BRIEFING_PREFIX + json.dumps(payload) + '\n', stderr='')
+        times = iter([datetime(2026, 12, 2, 15, 10), datetime(2026, 12, 2, 15, 11),
+                      datetime(2026, 12, 2, 15, 12), datetime(2026, 12, 2, 15, 13)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', return_value=proc) as child:
+            first_code, first = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
+                                                now_fn=lambda: next(times))
+            second_code, second = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
+                                                  now_fn=lambda: next(times))
+        self.assertEqual((first_code, first['outcome']), (0, 'briefing_ready'))
+        self.assertEqual((second_code, second['outcome']), (0, 'duplicate_suppressed'))
+        self.assertEqual(child.call_count, 1)
+        self.assertEqual(successful_receipt(self.receipts, date(2026, 12, 2))['run_id'], first['run_id'])
+
+    def test_failed_child_does_not_block_retry(self):
+        failed = MagicMock(returncode=17, stdout='', stderr='failed')
+        path, digest = self._briefing()
+        success = MagicMock(returncode=0, stderr='', stdout=HOST_BRIEFING_PREFIX + json.dumps(
+            {'version': 1, 'status': 'reference', 'briefing_path': str(path), 'briefing_sha256': digest}) + '\n')
+        times = iter([datetime(2026, 12, 2, 14, 50), datetime(2026, 12, 2, 14, 51),
+                      datetime(2026, 12, 2, 14, 52), datetime(2026, 12, 2, 14, 53)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', side_effect=[failed, success]):
+            first = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
+                                   now_fn=lambda: next(times))
+            second = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
+                                    now_fn=lambda: next(times))
+        self.assertEqual(first[0], 1)
+        self.assertEqual(second[0], 0)
+
+    def test_coverage_allows_late_but_requires_artifacts_and_minimum_days(self):
+        path, digest = self._briefing()
+        rows = []
+        for index, day in enumerate(('2026-12-01', '2026-12-02')):
+            rows.append({'version': 1, 'run_id': f'00000000-0000-0000-0000-00000000000{index}',
+                         'scheduled_date': day, 'phase': 'finished', 'outcome': 'briefing_ready',
+                         'started_at_beijing': day + ('T15:10:00' if index == 0 else 'T14:50:00'),
+                         'finished_at_beijing': day + 'T15:11:00', 'exit_code': 0,
+                         'briefing_path': str(path), 'briefing_sha256': digest, 'host_status': 'reference'})
+        from core.scheduler_receipts_v5 import write_receipt
+        for row in rows:
+            write_receipt(self.receipts, row)
+        report = audit_receipts(self.receipts, date(2026, 12, 1), date(2026, 12, 2),
+                                min_trading_days=2, trading_day_fn=lambda _: True)
+        self.assertTrue(report['coverage_passed'])
+        self.assertEqual(report['late_but_available'], ['2026-12-01'])
+
+    def test_failed_on_time_attempt_does_not_make_late_success_on_time(self):
+        path, digest = self._briefing()
+        from core.scheduler_receipts_v5 import write_receipt
+        common = {'version': 1, 'scheduled_date': '2026-12-02', 'phase': 'finished'}
+        write_receipt(self.receipts, {**common,
+            'run_id': '20000000-0000-0000-0000-000000000001', 'outcome': 'failed',
+            'started_at_beijing': '2026-12-02T14:50:00',
+            'finished_at_beijing': '2026-12-02T14:51:00', 'exit_code': 1})
+        write_receipt(self.receipts, {**common,
+            'run_id': '20000000-0000-0000-0000-000000000002', 'outcome': 'briefing_ready',
+            'started_at_beijing': '2026-12-02T15:10:00',
+            'finished_at_beijing': '2026-12-02T15:11:00', 'exit_code': 0,
+            'briefing_path': str(path), 'briefing_sha256': digest, 'host_status': 'reference'})
+        report = audit_receipts(self.receipts, date(2026, 12, 2), date(2026, 12, 2),
+                                min_trading_days=1, trading_day_fn=lambda _: True)
+        self.assertEqual(report['late_but_available'], ['2026-12-02'])
+
+    def test_daemon_waits_until_1450_and_limits_retries(self):
+        self.assertEqual(scheduler_decision(datetime(2026, 12, 2, 14, 49), self.receipts)[0],
+                         'wait_for_window')
+        from core.scheduler_receipts_v5 import write_receipt
+        for index, minute in enumerate((50, 53, 56)):
+            write_receipt(self.receipts, {
+                'version': 1, 'run_id': f'10000000-0000-0000-0000-00000000000{index}',
+                'scheduled_date': '2026-12-02', 'phase': 'finished', 'outcome': 'failed',
+                'started_at_beijing': f'2026-12-02T14:{minute:02d}:00',
+                'finished_at_beijing': f'2026-12-02T14:{minute:02d}:30', 'exit_code': 1})
+        action, attempts = scheduler_decision(datetime(2026, 12, 2, 15, 0), self.receipts)
+        self.assertEqual((action, attempts), ('attempts_exhausted', 3))
+
+    def test_scheduled_eod_persists_exact_quote_snapshot_and_blocks_on_failure(self):
+        import pandas as pd
+        frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261202145000',
+                               'quote_received_at': '2026-12-02T14:50:01', 'price': 10,
+                               'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                               'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+        frame.attrs.update(expected_codes=1, universe_snapshot_id='u1',
+                           universe_observed_at='2026-12-02T14:25:00', universe_source='test')
+        strategy = MagicMock(_last_quote_snapshot=frame,
+                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
+        path = self.root / 'intraday.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-1',
+                                       'V5_SCHEDULED_DATE': '2026-12-02',
+                                       'V5_INTRADAY_DB': str(path)}, clear=False):
+            result = _persist_scheduler_snapshot(strategy, [{'skip_reason': 'model gate'}])
+        self.assertEqual(result[0]['intraday_snapshot_rows'], 1)
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute('select scheduler_run_id,decision_eligible from intraday_snapshots_v5').fetchone(),
+                             ('run-1', 1))
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-2',
+                                       'V5_SCHEDULED_DATE': '2026-12-03',
+                                       'V5_INTRADAY_DB': str(self.root / 'bad.db')}, clear=False):
+            blocked = _persist_scheduler_snapshot(strategy, [{'code': '000001'}])
+        self.assertIn('生产快照证据熔断', blocked[0]['skip_reason'])
+
+    def test_late_snapshot_is_preserved_but_cannot_be_formal(self):
+        import pandas as pd
+        frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261202150959',
+                               'quote_received_at': '2026-12-02T15:10:00', 'price': 10,
+                               'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                               'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+        frame.attrs.update(expected_codes=1, universe_snapshot_id='u2',
+                           universe_observed_at='2026-12-02T14:45:00', universe_source='test')
+        strategy = MagicMock(_last_quote_snapshot=frame,
+                             _last_quote_completed_at=datetime(2026, 12, 2, 15, 10, 1))
+        path = self.root / 'late.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-late',
+                                       'V5_SCHEDULED_DATE': '2026-12-02',
+                                       'V5_INTRADAY_DB': str(path)}, clear=False):
+            result = _persist_scheduler_snapshot(strategy, [{'code': '000001'}])
+        self.assertIn('不具备正式决策资格', result[0]['skip_reason'])
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute('select decision_eligible from intraday_snapshots_v5').fetchone()[0], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
