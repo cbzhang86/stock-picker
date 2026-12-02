@@ -44,6 +44,7 @@ class TailShadowTests(unittest.TestCase):
         self.assertEqual(set(MODEL_SPECS), {'tail_trend_equal_v1', 'tail_reversal_equal_v1'})
         self.assertEqual(stored_hash, feature_spec_hash())
         self.assertIn('close_position', stored_spec)
+        self.assertIn('minimum_independent_oos_days', stored_spec)
 
     def test_future_or_duplicate_run_cannot_rewrite_primary_scores(self):
         record_tail_shadow(self.path, self.frame, self.at,

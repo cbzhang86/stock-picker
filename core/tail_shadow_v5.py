@@ -26,6 +26,14 @@ FEATURE_SPEC = {
     },
     'eligibility': 'positive price, amount, bid1_price and ask1_price',
     'scoring': 'within-snapshot average percentile rank; average ties; complete factors only',
+    'evaluation': {
+        'portfolio_top_n': 5,
+        'entry_reference': 'same-run 14:50 snapshot ask1_price',
+        'exit_reference': 'strict next trading-day same-tail snapshot bid1_price',
+        'minimum_independent_oos_days': 60,
+        'release_metric': 'cost-inclusive ledger net expectancy and paired baseline CI',
+        'proxy_warning': 'quote-side gross return is never release evidence',
+    },
     'models': MODEL_SPECS,
 }
 
