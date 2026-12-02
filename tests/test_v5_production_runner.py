@@ -271,6 +271,40 @@ class ProductionRunnerTests(unittest.TestCase):
             self.assertEqual(conn.execute(
                 'select universe_id from intraday_universe_refs_v5').fetchone()[0], 'u-partial')
 
+    def test_eligible_snapshot_records_shadow_scores_in_separate_database(self):
+        import pandas as pd
+        frame = pd.DataFrame([
+            {'code': '000001', 'quote_time': '20261202145000',
+             'quote_received_at': '2026-12-02T14:50:01', 'price': 10,
+             'pre_close': 9.8, 'open': 9.9, 'high': 10.1, 'low': 9.5,
+             'pct_chg': 2, 'turnover': 1, 'volume_ratio': 1.2,
+             'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+             'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2},
+            {'code': '000002', 'quote_time': '20261202145000',
+             'quote_received_at': '2026-12-02T14:50:01', 'price': 9.6,
+             'pre_close': 9.8, 'open': 9.7, 'high': 10.2, 'low': 9.5,
+             'pct_chg': -2, 'turnover': 1, 'volume_ratio': 1.2,
+             'volume': 100, 'amount': 1000, 'bid1_price': 9.59,
+             'bid1_qty_raw': 1, 'ask1_price': 9.61, 'ask1_qty_raw': 2},
+        ])
+        frame.attrs.update(expected_codes=2, universe_snapshot_id='u-shadow',
+                           universe_observed_at='2026-12-02T14:30:00', universe_source='test',
+                           universe_codes=('000001', '000002'))
+        strategy = MagicMock(_last_quote_snapshot=frame,
+                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
+        intraday = self.root / 'shadow-quotes.db'
+        shadow = self.root / 'shadow-scores.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-shadow',
+                                       'V5_SCHEDULED_DATE': '2026-12-02',
+                                       'V5_INTRADAY_DB': str(intraday),
+                                       'V5_TAIL_SHADOW_DB': str(shadow)}, clear=False):
+            result = _persist_scheduler_snapshot(strategy, [{'skip_reason': 'model gate'}])
+        self.assertEqual(result[0]['tail_shadow_score_rows'], 4)
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(shadow)) as conn:
+            self.assertEqual(conn.execute('select count(*) from tail_shadow_scores_v5').fetchone()[0], 4)
+
 
 if __name__ == '__main__':
     unittest.main()

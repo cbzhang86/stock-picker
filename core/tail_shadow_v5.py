@@ -1,0 +1,122 @@
+"""Pre-registered tail-session shadow scores; never publishes recommendations."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+from core.equal_weight_baseline_v5 import score_equal_weight
+
+
+MODEL_SPECS = {
+    'tail_trend_equal_v1': {'pct_chg': 1, 'close_position': 1},
+    'tail_reversal_equal_v1': {'pct_chg': -1, 'close_position': -1},
+}
+FEATURE_SPEC = {
+    'version': 1,
+    'factors': {
+        'pct_chg': 'Tencent cumulative percent change at the recorded snapshot',
+        'close_position': '(price-low)/(high-low), missing when high<=low',
+    },
+    'eligibility': 'positive price, amount, bid1_price and ask1_price',
+    'scoring': 'within-snapshot average percentile rank; average ties; complete factors only',
+    'models': MODEL_SPECS,
+}
+
+
+def feature_spec_hash():
+    raw = json.dumps(FEATURE_SPEC, ensure_ascii=False, sort_keys=True,
+                     separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _score_frame(frame, signal_time):
+    required = {'code', 'price', 'high', 'low', 'pct_chg', 'amount',
+                'quote_received_at', 'ask1_price', 'bid1_price'}
+    if frame is None or frame.empty or not required <= set(frame.columns):
+        raise ValueError('影子评分缺少盘中字段')
+    signal_time = pd.Timestamp(signal_time)
+    if pd.isna(signal_time) or signal_time.tzinfo is not None:
+        raise ValueError('影子评分信号时间无效')
+    panel = frame.copy()
+    panel['code'] = panel['code'].astype(str).str.zfill(6)
+    available = pd.to_datetime(panel['quote_received_at'], errors='coerce')
+    price = pd.to_numeric(panel['price'], errors='coerce')
+    high = pd.to_numeric(panel['high'], errors='coerce')
+    low = pd.to_numeric(panel['low'], errors='coerce')
+    amount = pd.to_numeric(panel['amount'], errors='coerce')
+    ask = pd.to_numeric(panel['ask1_price'], errors='coerce')
+    bid = pd.to_numeric(panel['bid1_price'], errors='coerce')
+    if (panel['code'].duplicated().any() or available.isna().any() or
+            (available > signal_time).any() or
+            (available.dt.date != signal_time.date()).any()):
+        raise ValueError('影子评分证券或特征可用时间无效')
+    width = high - low
+    panel['close_position'] = ((price - low) / width).where(width > 0)
+    panel['pct_chg'] = pd.to_numeric(panel['pct_chg'], errors='coerce')
+    panel['signal_time'] = signal_time
+    panel['feature_available_at'] = available
+    tradable_reference = (price > 0) & (amount > 0) & (ask > 0) & (bid > 0)
+    panel = panel.loc[tradable_reference].copy()
+    if panel.empty:
+        raise ValueError('影子评分没有具备双边报价的证券')
+    rows = []
+    for model_id, directions in MODEL_SPECS.items():
+        scores = score_equal_weight(panel, directions)
+        valid = scores.dropna().sort_values(ascending=False, kind='mergesort')
+        for rank, (index, score) in enumerate(valid.items(), 1):
+            value = float(score)
+            if not math.isfinite(value):
+                continue
+            rows.append((model_id, str(panel.at[index, 'code']), rank, value,
+                         signal_time.isoformat(), available.at[index].isoformat()))
+    if not rows:
+        raise ValueError('影子评分因子覆盖不足')
+    return panel, rows
+
+
+def record_tail_shadow(db_path, frame, signal_time, *, scheduler_run_id,
+                       snapshot_received_at):
+    """Persist full cross-sectional scores before any T+1 label exists."""
+    if (not isinstance(scheduler_run_id, str) or not scheduler_run_id.strip() or
+            not isinstance(snapshot_received_at, datetime) or snapshot_received_at.tzinfo is not None or
+            pd.Timestamp(signal_time) != pd.Timestamp(snapshot_received_at)):
+        raise ValueError('影子评分运行标识或快照时间无效')
+    panel, rows = _score_frame(frame, signal_time)
+    spec_hash = feature_spec_hash()
+    with closing(sqlite3.connect(str(db_path))) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables - {'tail_shadow_runs_v5', 'tail_shadow_scores_v5'}:
+            raise ValueError('只能写入独立的尾盘影子评分数据库')
+        conn.execute('''CREATE TABLE IF NOT EXISTS tail_shadow_runs_v5 (
+            scheduler_run_id TEXT PRIMARY KEY, snapshot_received_at TEXT NOT NULL,
+            created_at TEXT NOT NULL, feature_spec_hash TEXT NOT NULL,
+            feature_spec_json TEXT NOT NULL,
+            input_rows INTEGER NOT NULL, scored_rows INTEGER NOT NULL,
+            model_count INTEGER NOT NULL)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS tail_shadow_scores_v5 (
+            scheduler_run_id TEXT NOT NULL, model_id TEXT NOT NULL, code TEXT NOT NULL,
+            rank INTEGER NOT NULL, score REAL NOT NULL, signal_time TEXT NOT NULL,
+            feature_available_at TEXT NOT NULL,
+            PRIMARY KEY(scheduler_run_id,model_id,code))''')
+        scored_codes = len({row[1] for row in rows})
+        conn.execute('INSERT INTO tail_shadow_runs_v5 VALUES (?,?,?,?,?,?,?,?)',
+                     (scheduler_run_id, snapshot_received_at.isoformat(),
+                      datetime.now().isoformat(), spec_hash,
+                      json.dumps(FEATURE_SPEC, ensure_ascii=False, sort_keys=True),
+                      len(panel), scored_codes,
+                      len(MODEL_SPECS)))
+        conn.executemany('''INSERT INTO tail_shadow_scores_v5
+            (scheduler_run_id,model_id,code,rank,score,signal_time,feature_available_at)
+            VALUES (?,?,?,?,?,?,?)''',
+            [(scheduler_run_id, *row) for row in rows])
+    return {'models': len(MODEL_SPECS), 'scored_codes': scored_codes,
+            'score_rows': len(rows), 'feature_spec_hash': spec_hash}

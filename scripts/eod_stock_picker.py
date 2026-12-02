@@ -103,6 +103,25 @@ def _persist_scheduler_snapshot(strategy, recommendations):
         for recommendation in recommendations:
             recommendation.update(evidence)
         logger.info('已保存生产同时间行情证据: %s 行，快照 %s', count, received.isoformat())
+        shadow_path = os.environ.get('V5_TAIL_SHADOW_DB')
+        if decision_eligible and shadow_path:
+            try:
+                from core.tail_shadow_v5 import record_tail_shadow
+                shadow = record_tail_shadow(
+                    shadow_path, frame, received, scheduler_run_id=run_id,
+                    snapshot_received_at=received)
+                evidence['tail_shadow_score_rows'] = shadow['score_rows']
+                evidence['tail_shadow_feature_spec_hash'] = shadow['feature_spec_hash']
+                for recommendation in recommendations:
+                    recommendation.update({
+                        'tail_shadow_score_rows': shadow['score_rows'],
+                        'tail_shadow_feature_spec_hash': shadow['feature_spec_hash'],
+                    })
+                logger.info('已保存预注册尾盘影子评分: %s 行', shadow['score_rows'])
+            except Exception as exc:
+                # Research capture is deliberately non-publishing and cannot
+                # convert a valid briefing into a production failure.
+                logger.error('尾盘影子评分保存失败（不影响简报）: %s', exc)
         if not decision_eligible and any(rec.get('code') for rec in recommendations):
             status = recommendations[0].get('data_source_status') if recommendations else None
             return [{'skip_reason': '生产快照不具备正式决策资格：' + str(eligibility_reason),
