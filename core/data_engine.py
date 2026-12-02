@@ -714,6 +714,16 @@ class DataEngine:
         if self._all_codes is not None:
             return self._all_codes
 
+        # A scheduled V5 run needs an observed universe with source and
+        # completion time.  The legacy JSON cache intentionally contains only
+        # a date and codes, so it is suitable for a reference scan but cannot
+        # support a formal point-in-time decision.  When the dedicated V5
+        # snapshot is absent, skip that cache once and refresh the roster from
+        # its source; if the refresh fails, the final stale-cache fallback
+        # still lets the reference briefing run without pretending that the
+        # roster is formally eligible.
+        scheduled_v5_run = bool(os.environ.get('V5_SCHEDULER_RUN_ID'))
+
         # Prefer the separately observed, short-lived same-day universe when
         # available. Legacy cache remains a fallback and retains its stale flag.
         try:
@@ -731,12 +741,13 @@ class DataEngine:
             logger.warning('V5 股票池快照不可用: %s', str(exc)[:100])
 
         # 从本地缓存读取
-        cached = self._read_codes_cache()
-        if cached:
-            self._all_codes = cached
-            self._universe_stale = False
-            self._update_source_status('akshare_codes', True)
-            return cached
+        if not scheduled_v5_run:
+            cached = self._read_codes_cache()
+            if cached:
+                self._all_codes = cached
+                self._universe_stale = False
+                self._update_source_status('akshare_codes', True)
+                return cached
 
         # 远程拉取
         for attempt in range(3):
@@ -753,6 +764,26 @@ class DataEngine:
                 self._all_codes = codes
                 self._universe_stale = False
                 self._write_codes_cache(codes)
+                if scheduled_v5_run:
+                    try:
+                        from core.trading_calendar import beijing_now
+                        from core.v5_universe_cache import append_universe
+                        observed_at = beijing_now().replace(tzinfo=None)
+                        universe_path = os.path.join(
+                            os.path.dirname(os.path.dirname(__file__)),
+                            'data', 'cache', 'universe_v5.db')
+                        snapshot_id = append_universe(
+                            universe_path, codes, observed_at=observed_at,
+                            source='akshare_stock_info_a_code_name')
+                        self._universe_provenance = {
+                            'codes': codes, 'observed_at': observed_at,
+                            'source': 'akshare_stock_info_a_code_name',
+                            'snapshot_id': snapshot_id,
+                        }
+                    except Exception as exc:
+                        # Quotes may still be useful as a reference snapshot,
+                        # but formal eligibility must remain closed.
+                        logger.warning('V5 股票池快照写入失败: %s', str(exc)[:100])
                 self._update_source_status('akshare_codes', True)
                 logger.info(f"A股代码列表: {len(codes)} 只")
                 return codes
@@ -1223,6 +1254,11 @@ class DataEngine:
             df.attrs['universe_snapshot_id'] = provenance['snapshot_id']
             df.attrs['universe_observed_at'] = provenance['observed_at'].isoformat()
             df.attrs['universe_source'] = provenance['source']
+            # Keep the complete requested roster separate from the rows that
+            # the quote provider actually returned.  This lets downstream
+            # evidence persist a partial response and calculate coverage
+            # instead of mislabelling the response rows as the full universe.
+            df.attrs['universe_codes'] = tuple(provenance['codes'])
         df.attrs['universe_description'] = '沪深候选范围；不含北交所，ST/退市按当前名称过滤'
         self.cache[cache_key] = df
         # 性能（2026-09-06）：模块级共享。短线与长线策略各自持有独立

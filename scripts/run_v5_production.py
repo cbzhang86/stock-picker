@@ -14,7 +14,7 @@ import socket
 import subprocess
 import sys
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,7 +116,9 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
                 payload = _host_payload(proc.stdout)
                 if payload.get('status') not in ('formal', 'reference'):
                     raise ValueError(f"没有可交付的本次简报: {payload.get('status')}")
-                final = {**base, 'phase': 'finished', 'outcome': 'briefing_ready', 'exit_code': 0,
+                outcome = ('pre_schedule_briefing_ready'
+                           if now.time() < time(14, 50) else 'briefing_ready')
+                final = {**base, 'phase': 'finished', 'outcome': outcome, 'exit_code': 0,
                          'host_status': payload['status'], 'briefing_path': payload.get('briefing_path'),
                          'briefing_sha256': payload.get('briefing_sha256'), 'reason': None,
                          'log_path': str(log_path.resolve()),

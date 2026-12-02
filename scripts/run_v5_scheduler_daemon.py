@@ -68,7 +68,8 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
     if errors:
         return 'receipt_error', errors
     attempted = [row for row in rows if row.get('phase') == 'finished'
-                 and row.get('outcome') not in ('duplicate_suppressed',)]
+                 and row.get('outcome') not in
+                 ('duplicate_suppressed', 'pre_schedule_briefing_ready')]
     if len(attempted) >= MAX_ATTEMPTS_PER_DAY:
         return 'attempts_exhausted', len(attempted)
     finished = [datetime.fromisoformat(row['finished_at_beijing']) for row in attempted

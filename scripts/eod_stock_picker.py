@@ -76,13 +76,15 @@ def _persist_scheduler_snapshot(strategy, recommendations):
             raise ValueError('生产运行没有完整行情快照')
         if scheduled != received.date().isoformat():
             raise ValueError('生产快照与排程日期不一致')
-        import pandas as pd
-        observed = pd.Timestamp(frame.attrs.get('universe_observed_at')).to_pydatetime()
-        universe = {'codes': frame['code'].astype(str).str.zfill(6).tolist(),
-                    'snapshot_id': frame.attrs.get('universe_snapshot_id'),
-                    'observed_at': observed, 'source': frame.attrs.get('universe_source')}
         from core.data_quality_monitor import DataQualityMonitor
         provenance_reason = DataQualityMonitor.universe_provenance_reason(frame)
+        universe = None
+        if provenance_reason is None:
+            import pandas as pd
+            observed = pd.Timestamp(frame.attrs.get('universe_observed_at')).to_pydatetime()
+            universe = {'codes': list(frame.attrs['universe_codes']),
+                        'snapshot_id': frame.attrs.get('universe_snapshot_id'),
+                        'observed_at': observed, 'source': frame.attrs.get('universe_source')}
         _, freshness_reason = DataQualityMonitor.fresh_quotes(frame, received)
         eligibility_reason = provenance_reason or freshness_reason
         decision_eligible = _short_formal_window(received) and eligibility_reason is None
@@ -96,7 +98,8 @@ def _persist_scheduler_snapshot(strategy, recommendations):
                                require_row_receipts=True)
         evidence = {'intraday_snapshot_received_at': received.isoformat(),
                     'intraday_snapshot_rows': count, 'scheduler_run_id': run_id,
-                    'intraday_snapshot_decision_eligible': decision_eligible}
+                    'intraday_snapshot_decision_eligible': decision_eligible,
+                    'intraday_snapshot_eligibility_reason': eligibility_reason}
         for recommendation in recommendations:
             recommendation.update(evidence)
         logger.info('已保存生产同时间行情证据: %s 行，快照 %s', count, received.isoformat())

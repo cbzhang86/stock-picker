@@ -200,6 +200,17 @@ class DataQualityMonitor:
     def universe_provenance_reason(quotes):
         if not all(quotes.attrs.get(k) for k in ('universe_snapshot_id', 'universe_observed_at', 'universe_source')):
             return '股票池缺少可追溯的来源、快照或采集时间'
+        known = quotes.attrs.get('universe_codes')
+        expected = quotes.attrs.get('expected_codes')
+        if (not isinstance(known, (list, tuple)) or isinstance(expected, bool) or
+                not isinstance(expected, int) or len(known) != expected or
+                len(set(known)) != expected or any(not isinstance(code, str) or
+                                                    len(code) != 6 or not code.isdigit()
+                                                    for code in known)):
+            return '股票池快照缺少完整且唯一的代码清单'
+        observed = set(quotes['code'].astype(str).str.zfill(6)) if 'code' in quotes else set()
+        if not observed <= set(known):
+            return '行情包含股票池快照之外的代码'
         return None
 
     @staticmethod

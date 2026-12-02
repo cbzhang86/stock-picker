@@ -15,6 +15,7 @@ from pathlib import Path
 
 RECEIPT_VERSION = 1
 SUCCESS_OUTCOMES = frozenset({'briefing_ready', 'non_trading_complete'})
+BRIEFING_OUTCOMES = frozenset({'briefing_ready', 'pre_schedule_briefing_ready'})
 
 
 def receipt_path(directory, scheduled_date, run_id):
@@ -80,7 +81,7 @@ def successful_receipt(directory, scheduled_date):
 
 def verify_briefing(receipt):
     """Verify a briefing advertised by a finished scheduler receipt."""
-    if receipt.get('outcome') != 'briefing_ready':
+    if receipt.get('outcome') not in BRIEFING_OUTCOMES:
         return None
     path_text, expected = receipt.get('briefing_path'), receipt.get('briefing_sha256')
     if not path_text or not expected:

@@ -7,7 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from core.scheduler_receipts_v5 import load_receipts, successful_receipt
+from core.scheduler_receipts_v5 import load_receipts, successful_receipt, write_receipt
 from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
@@ -42,12 +42,27 @@ class ProductionRunnerTests(unittest.TestCase):
             code, row = run_production(root=self.root, receipts_dir=self.receipts, logs_dir=self.logs,
                                        now_fn=lambda: next(times))
         self.assertEqual(code, 0)
-        self.assertEqual(row['outcome'], 'briefing_ready')
+        self.assertEqual(row['outcome'], 'pre_schedule_briefing_ready')
         self.assertEqual(row['host_status'], 'reference')
         child.assert_called_once()
         stored, errors = load_receipts(self.receipts)
         self.assertFalse(errors)
-        self.assertEqual(stored[0]['outcome'], 'briefing_ready')
+        self.assertEqual(stored[0]['outcome'], 'pre_schedule_briefing_ready')
+        self.assertIsNone(successful_receipt(self.receipts, date(2026, 12, 2)))
+
+    def test_pre_schedule_briefings_do_not_consume_daemon_attempts(self):
+        for index in range(3):
+            write_receipt(self.receipts, {
+                'version': 1, 'run_id': f'10000000-0000-0000-0000-00000000000{index}',
+                'scheduled_date': '2026-12-02', 'phase': 'finished',
+                'outcome': 'pre_schedule_briefing_ready', 'exit_code': 0,
+                'started_at_beijing': f'2026-12-02T{9 + index:02d}:00:00',
+                'finished_at_beijing': f'2026-12-02T{9 + index:02d}:00:10',
+                'host_status': 'reference', 'briefing_path': None,
+                'briefing_sha256': None,
+            })
+        self.assertEqual(scheduler_decision(datetime(2026, 12, 2, 14, 50), self.receipts),
+                         ('run', 1))
 
     def test_late_reference_is_success_and_duplicate_is_suppressed(self):
         path, digest = self._briefing()
@@ -161,7 +176,8 @@ class ProductionRunnerTests(unittest.TestCase):
                                'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
                                'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
         frame.attrs.update(expected_codes=1, universe_snapshot_id='u1',
-                           universe_observed_at='2026-12-02T14:25:00', universe_source='test')
+                           universe_observed_at='2026-12-02T14:25:00', universe_source='test',
+                           universe_codes=('000001',))
         strategy = MagicMock(_last_quote_snapshot=frame,
                              _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
         path = self.root / 'intraday.db'
@@ -188,7 +204,8 @@ class ProductionRunnerTests(unittest.TestCase):
                                'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
                                'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
         frame.attrs.update(expected_codes=1, universe_snapshot_id='u2',
-                           universe_observed_at='2026-12-02T14:45:00', universe_source='test')
+                           universe_observed_at='2026-12-02T14:45:00', universe_source='test',
+                           universe_codes=('000001',))
         strategy = MagicMock(_last_quote_snapshot=frame,
                              _last_quote_completed_at=datetime(2026, 12, 2, 15, 10, 1))
         path = self.root / 'late.db'
@@ -201,6 +218,58 @@ class ProductionRunnerTests(unittest.TestCase):
         from contextlib import closing
         with closing(sqlite3.connect(path)) as conn:
             self.assertEqual(conn.execute('select decision_eligible from intraday_snapshots_v5').fetchone()[0], 0)
+
+    def test_missing_universe_provenance_preserves_ineligible_quote_evidence(self):
+        import pandas as pd
+        frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261202145000',
+                               'quote_received_at': '2026-12-02T14:50:01', 'price': 10,
+                               'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                               'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+        frame.attrs['expected_codes'] = 1
+        strategy = MagicMock(_last_quote_snapshot=frame,
+                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
+        path = self.root / 'missing-universe.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-no-universe',
+                                       'V5_SCHEDULED_DATE': '2026-12-02',
+                                       'V5_INTRADAY_DB': str(path)}, clear=False):
+            result = _persist_scheduler_snapshot(strategy, [{'code': '000001'}])
+        self.assertIn('不具备正式决策资格', result[0]['skip_reason'])
+        self.assertIn('股票池缺少可追溯', result[0]['skip_reason'])
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute(
+                'select scheduler_run_id,decision_eligible from intraday_snapshots_v5').fetchone(),
+                ('run-no-universe', 0))
+            self.assertEqual(conn.execute('select count(*) from intraday_quotes_v5').fetchone()[0], 1)
+            self.assertEqual(conn.execute('select count(*) from intraday_universe_refs_v5').fetchone()[0], 0)
+
+    def test_partial_quote_response_uses_complete_universe_for_coverage(self):
+        import pandas as pd
+        frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261202145000',
+                               'quote_received_at': '2026-12-02T14:50:01', 'price': 10,
+                               'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                               'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+        frame.attrs.update(expected_codes=2, universe_snapshot_id='u-partial',
+                           universe_observed_at='2026-12-02T14:45:00', universe_source='test',
+                           universe_codes=('000001', '600000'))
+        strategy = MagicMock(_last_quote_snapshot=frame,
+                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
+        path = self.root / 'partial.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-partial',
+                                       'V5_SCHEDULED_DATE': '2026-12-02',
+                                       'V5_INTRADAY_DB': str(path)}, clear=False):
+            result = _persist_scheduler_snapshot(strategy, [{'code': '000001'}])
+        self.assertIn('不具备正式决策资格', result[0]['skip_reason'])
+        self.assertIn('覆盖不足', result[0]['skip_reason'])
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute(
+                'select expected_codes,received_codes,decision_eligible from intraday_snapshots_v5').fetchone(),
+                (2, 1, 0))
+            self.assertEqual(conn.execute(
+                'select universe_id from intraday_universe_refs_v5').fetchone()[0], 'u-partial')
 
 
 if __name__ == '__main__':

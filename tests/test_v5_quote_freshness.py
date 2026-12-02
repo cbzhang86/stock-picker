@@ -54,7 +54,7 @@ class QuoteFreshnessTests(unittest.TestCase):
     def test_formal_universe_requires_source_and_snapshot(self):
         self.assertIsNotNone(DataQualityMonitor.universe_provenance_reason(self.quotes))
         self.quotes.attrs.update(universe_snapshot_id='u1', universe_observed_at='2026-11-10T14:20:00',
-                                 universe_source='test')
+                                 universe_source='test', universe_codes=('000001', '000002', '000003'))
         self.assertIsNone(DataQualityMonitor.universe_provenance_reason(self.quotes))
 
     def test_coverage_cannot_exceed_expected_universe(self):
