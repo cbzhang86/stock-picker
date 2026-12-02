@@ -11,7 +11,7 @@ from core.scheduler_receipts_v5 import load_receipts, successful_receipt
 from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
-from scripts.run_v5_scheduler_daemon import scheduler_decision
+from scripts.run_v5_scheduler_daemon import scheduler_decision, write_acceptance_snapshot
 from scripts.eod_stock_picker import _persist_scheduler_snapshot
 
 
@@ -137,6 +137,16 @@ class ProductionRunnerTests(unittest.TestCase):
                 'finished_at_beijing': f'2026-12-02T14:{minute:02d}:30', 'exit_code': 1})
         action, attempts = scheduler_decision(datetime(2026, 12, 2, 15, 0), self.receipts)
         self.assertEqual((action, attempts), ('attempts_exhausted', 3))
+
+    def test_daemon_writes_post_run_acceptance_snapshot(self):
+        path = self.root / 'acceptance.json'
+        expected = {'reference_service_ready': True, 'formal_data_ready': False,
+                    'model_ready': False, 'production_ready': False, 'version': 1}
+        summary = write_acceptance_snapshot(
+            date(2026, 12, 2), root=self.root, receipts_dir=self.receipts, path=path,
+            audit_fn=lambda *args, **kwargs: expected)
+        self.assertEqual(summary, {key: expected[key] for key in summary})
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8')), expected)
 
     def test_scheduled_eod_persists_exact_quote_snapshot_and_blocks_on_failure(self):
         import pandas as pd

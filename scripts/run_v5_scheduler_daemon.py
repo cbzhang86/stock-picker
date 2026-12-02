@@ -26,6 +26,7 @@ from scripts.run_v5_production import run_production
 RECEIPTS = ROOT / 'data' / 'run_state' / 'v5_scheduler'
 LOGS = ROOT / 'data' / 'logs'
 HEARTBEAT = ROOT / 'data' / 'run_state' / 'v5_scheduler_daemon.json'
+ACCEPTANCE = ROOT / 'data' / 'run_state' / 'v5_acceptance_latest.json'
 MAX_ATTEMPTS_PER_DAY = 3
 RETRY_SECONDS = 120
 
@@ -90,6 +91,19 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
     return action, detail
 
 
+def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
+                              path=ACCEPTANCE, audit_fn=None):
+    """Audit the just-finished day; failure never converts a run to success."""
+    if audit_fn is None:
+        from scripts.audit_v5_production_acceptance import audit_production_acceptance
+        audit_fn = audit_production_acceptance
+    report = audit_fn(receipts_dir, Path(root) / 'data' / 'cache' / 'intraday_quotes_v5.db',
+                      day, day, minimum_trading_days=1)
+    _atomic_json(path, report)
+    return {key: report.get(key) for key in
+            ('reference_service_ready', 'formal_data_ready', 'model_ready', 'production_ready')}
+
+
 def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     log_path = LOGS / 'v5_scheduler_daemon.log'
@@ -108,6 +122,12 @@ def main():
             now = _now()
             try:
                 action, detail = daemon_tick(now)
+                if action == 'run':
+                    try:
+                        detail['acceptance'] = write_acceptance_snapshot(now.date())
+                    except Exception as exc:
+                        detail['acceptance_error'] = str(exc)
+                        logging.exception('本次运行后的 V5 验收审计失败')
                 _atomic_json(HEARTBEAT, {'version': 1, 'pid': os.getpid(),
                                          'checked_at_beijing': now.isoformat(),
                                          'action': action, 'detail': detail})
