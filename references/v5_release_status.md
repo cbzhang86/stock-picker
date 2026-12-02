@@ -176,7 +176,7 @@
 
 ## 12 月 2 日生产调度与证据链复核
 
-- **P0 本机生产入口。** 新增 `scripts/run_v5_production.py` 作为唯一受支持的本地调度入口。它只处理当前北京时间日期，交易日 14:45 前拒绝启动，晚跑仍允许生成明确标记的同日参考简报；成功回执防止同日重复运行，失败或超时可重试。每次运行保存独立日志和原子 JSON 回执，核对唯一一条 `V5_HOST_BRIEFING`、产物路径及 SHA-256。入口不下单、不发送消息。
+- **P0 本机生产入口。** 新增 `scripts/run_v5_production.py` 作为唯一受支持的本地调度入口。它只处理当前北京时间日期，交易日 14:45 前拒绝启动，晚跑仍允许生成明确标记的同日参考简报；成功回执防止同日重复运行，失败或超时可重试。每次运行保存独立日志和原子 JSON 回执，超时时保留已捕获的子进程标准输出与错误输出，并核对唯一一条 `V5_HOST_BRIEFING`、产物路径及 SHA-256。入口不下单、不发送消息。
 - **P0 调度宿主。** 尝试注册 `StockPickerV5Production` Windows 计划任务时，`Register-ScheduledTask` 与 `schtasks /Create` 均返回“Access is denied”，复核确认没有留下同名任务。保留 `scripts/install_v5_production_task.ps1` 供以后在具备权限时切换；其计划为每日 14:50、错过后尽快启动、最多两次重启、单实例和 35 分钟上限。
 - **P0 当前用户回退。** 已在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 安装精确名称 `StockPickerV5Scheduler`，运行 `scripts/run_v5_scheduler_daemon.py`。守护进程每 30 秒检查一次，14:50 前只写心跳；每个日期最多三次尝试，失败后至少间隔 120 秒，成功回执后不再重复。2026-12-02 10:00 重启后的进程号为 12452，心跳为 `wait_for_window`。它依赖用户已登录，不能等同于 Windows 服务；回滚命令是 `powershell -File scripts/install_v5_user_scheduler.ps1 -Uninstall`，回滚不删除报告、日志或回执。
 - **P0 晚跑可用性。** 回执覆盖审计把晚跑但成功生成的同日参考简报计入“可用”，同时单列 `late_but_available`，不再因迟到完全不给参考。准时判断只使用成功运行本身的启动时间，不能由同日另一条准时但失败的尝试冒充。正式推荐仍必须在 14:45–14:57 连续竞价窗口内完成并通过最终行情时效核验。

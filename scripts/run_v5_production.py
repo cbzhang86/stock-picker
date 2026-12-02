@@ -46,6 +46,17 @@ def _host_payload(stdout):
     return payload
 
 
+def _text_output(value):
+    if value is None:
+        return ''
+    return value.decode('utf-8', errors='replace') if isinstance(value, bytes) else str(value)
+
+
+def _write_run_log(path, command, stdout='', stderr=''):
+    path.write_text('COMMAND ' + json.dumps(command, ensure_ascii=False) + '\nSTDOUT\n' +
+                    _text_output(stdout) + '\nSTDERR\n' + _text_output(stderr), encoding='utf-8')
+
+
 def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT_LOGS,
                    scheduled_date=None, trigger='manual', timeout_seconds=1800, now_fn=_now):
     root, receipts_dir, logs_dir = Path(root), Path(receipts_dir), Path(logs_dir)
@@ -106,8 +117,7 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
             proc = subprocess.run(command, cwd=str(root), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout_seconds,
                                   env=child_env)
-            log_path.write_text('COMMAND ' + json.dumps(command, ensure_ascii=False) + '\nSTDOUT\n' +
-                                proc.stdout + '\nSTDERR\n' + proc.stderr, encoding='utf-8')
+            _write_run_log(log_path, command, proc.stdout, proc.stderr)
             if proc.returncode != 0:
                 raise RuntimeError(f'daily_job_exit_{proc.returncode}')
             if trading_day:
@@ -124,9 +134,15 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
                 final = {**base, 'phase': 'finished', 'outcome': 'non_trading_complete', 'exit_code': 0,
                          'reason': 'calendar_non_trading_day', 'log_path': str(log_path.resolve()),
                          'finished_at_beijing': now_fn().isoformat()}
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            log_error = None
+            try:
+                _write_run_log(log_path, command, exc.stdout, exc.stderr)
+            except OSError as write_exc:
+                log_error = f';log_write_failed:{write_exc}'
             final = {**base, 'phase': 'finished', 'outcome': 'timeout', 'exit_code': 124,
-                     'reason': f'timeout_after_{timeout_seconds}s', 'log_path': str(log_path.resolve()),
+                     'reason': f'timeout_after_{timeout_seconds}s{log_error or ""}',
+                     'log_path': str(log_path.resolve()) if log_error is None else None,
                      'finished_at_beijing': now_fn().isoformat()}
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             final = {**base, 'phase': 'finished', 'outcome': 'failed', 'exit_code': 1,

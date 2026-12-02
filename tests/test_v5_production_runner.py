@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+import subprocess
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -75,6 +76,20 @@ class ProductionRunnerTests(unittest.TestCase):
                                     now_fn=lambda: next(times))
         self.assertEqual(first[0], 1)
         self.assertEqual(second[0], 0)
+
+    def test_timeout_preserves_partial_child_output(self):
+        times = iter([datetime(2026, 12, 2, 14, 50), datetime(2026, 12, 2, 14, 51)])
+        timeout = subprocess.TimeoutExpired(['fixture'], 1, output=b'partial stdout',
+                                            stderr=b'partial stderr')
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', side_effect=timeout):
+            code, row = run_production(root=self.root, receipts_dir=self.receipts,
+                                       logs_dir=self.logs, timeout_seconds=1,
+                                       now_fn=lambda: next(times))
+        self.assertEqual((code, row['outcome']), (124, 'timeout'))
+        log = Path(row['log_path']).read_text(encoding='utf-8')
+        self.assertIn('partial stdout', log)
+        self.assertIn('partial stderr', log)
 
     def test_coverage_allows_late_but_requires_artifacts_and_minimum_days(self):
         path, digest = self._briefing()
