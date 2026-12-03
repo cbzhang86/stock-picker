@@ -41,6 +41,7 @@ EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
 EXCLUDED_NAMES = {"Thumbs.db"}
 LOCK_SUFFIX = ".lock"
 TEST_COUNT_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s")
+SMOKE_COUNT_RE = re.compile(r"TOTAL\s+PASS\s+(\d+)\s+FAIL\s+(\d+)")
 
 
 def _beijing_now() -> dt.datetime:
@@ -222,6 +223,8 @@ def _suite_commands(suite: str) -> Iterable[tuple[str, list[str]]]:
             ".",
             "-q",
         ]
+    if suite in {"smoke", "all"}:
+        yield "smoke", [sys.executable, "scripts/verify_runtime_smoke.py"]
 
 
 def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) -> dict:
@@ -231,6 +234,7 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
+        "STOCK_PICKER_ISOLATED_TEST_ROOT": str(workspace),
     })
     started = _beijing_now()
     process = subprocess.Popen(
@@ -255,12 +259,16 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
     finished = _beijing_now()
     output = "".join(captured)
     match = TEST_COUNT_RE.search(output)
+    smoke_match = SMOKE_COUNT_RE.search(output)
+    test_count = int(match.group(1)) if match else None
+    if smoke_match:
+        test_count = int(smoke_match.group(1)) + int(smoke_match.group(2))
     return {
         "name": name,
         "command": command,
         "return_code": return_code,
         "passed": return_code == 0,
-        "test_count": int(match.group(1)) if match else None,
+        "test_count": test_count,
         "reported_seconds": float(match.group(2)) if match else None,
         "wall_seconds": round((finished - started).total_seconds(), 3),
         "started_at_beijing": started.isoformat(),
@@ -280,7 +288,7 @@ def _safe_cleanup(workspace: Path) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("v5", "full", "all"), default="all")
+    parser.add_argument("--suite", choices=("v5", "full", "smoke", "all"), default="all")
     parser.add_argument("--source-root", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--artifacts-dir", type=Path)
     parser.add_argument("--keep-workspace", action="store_true")

@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **当前开发基线**：至少 850 单元测试；通过情况以最新隔离测试报告为准。V5 尚未完成生产验收。
+> **当前开发基线**：至少 856 单元测试；另有 35 项隔离动态冒烟；通过情况以最新隔离测试报告为准。V5 尚未完成生产验收。
 >
 > **历史状态（2026-09-21）**：代码冻结（稳定版 v-G），进入观察期。565 单元测试 + 门禁 9/0 全绿。
 
@@ -153,7 +153,8 @@ python scripts/evaluate_all.py
 
 # V5 发布回归：在系统临时目录创建一致性副本，依次运行 V5 与全量测试
 # 不要直接在生产工作区运行 unittest discover
-python scripts/verify_v5_isolated.py
+python scripts/verify_v5_isolated.py                    # V5 + 全量 + 动态冒烟
+python scripts/verify_v5_isolated.py --suite smoke      # 仅动态冒烟
 
 # 复盘笔记（预测-对账闭环）
 python scripts/postmortem.py stats --days 7      # 命中率；退出码 1 = 熔断
@@ -169,7 +170,7 @@ python scripts/verify.py
 `verify_v5_isolated.py` 会排除锁文件和 SQLite WAL/SHM 旁路文件，并在私有暂存区
 取得稳定的主库/WAL 副本后通过 SQLite backup API 生成可校验数据库；测试写入只发生在
 临时工作区。每次运行在系统临时目录保留 `manifest.json` 和分套件日志，成功时删除测试
-工作区，失败时保留现场。`--suite v5|full|all` 可选择范围，`--keep-workspace` 可保留成功
+工作区，失败时保留现场。`--suite v5|full|smoke|all` 可选择范围，`--keep-workspace` 可保留成功
 副本。该入口是本机发布回归门禁，不等于真实交易日调度、60 日前向 OOS、成交/成本及
 人工审阅验收；仓库目前没有跟踪的远程 CI 工作流。
 
@@ -376,7 +377,7 @@ stock-picker/
 │   ├── prefetch_tdx.py            # 通达信估值/事件预取
 │   └── prefetch_asharehub.py      # 非交易日配额预取
 │
-├── tests/                         # 850+ 个单元测试（含 V5、硬契约锁 + 守卫测试）
+├── tests/                         # 856+ 个单元测试（含 V5、硬契约锁 + 守卫测试）
 ├── config.yml                     # 中心配置
 ├── SKILL.md                       # AI 助手技能文件
 ├── CHEATSHEET.md                  # 使用备忘录

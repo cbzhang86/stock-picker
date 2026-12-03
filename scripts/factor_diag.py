@@ -8,7 +8,7 @@
   2. 跨期相关性矩阵 (Pearson + Spearman) — 仅 data_available=True 样本
   3. 同日截面相关 — 消除时间混杂，检测 Simpson 悖论
 
-退出码: 0=正常, 1=无数据, 2=有恒值因子(>40% 众数占比)
+退出码: 0=正常, 1=无数据, 2=有退化因子, 3=样本过期/日历无法确认
 """
 import sqlite3
 import json
@@ -27,6 +27,7 @@ DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 # 2026-09-23（审查报告 R2）：清单改由 core/factor_registry **单一来源**派生
 # （本文件此前漏掉 4 个启用因子 → 恒值检测"假绿灯"，见 2026-09-22 事故记录）。
 from core.factor_registry import DIAG_FACTORS, SPARSE_FACTORS
+from core.trading_calendar import beijing_now, trading_days
 
 FACTORS = list(DIAG_FACTORS)
 # 天生稀疏因子豁免恒值判定：多数样本恒 50（中性值）是设计使然，非数据异常
@@ -38,6 +39,7 @@ WINDOW_DAYS = 30
 # 按"恒值"报警是**误报**（会 rc=2 让自动化误判数据源断了）。样本不足时改报
 # "样本不足，无法判定"，不计入 has_const。
 MIN_SAMPLES_FOR_CONST = 10
+MAX_SAMPLE_STALENESS_TRADING_DAYS = 5
 
 
 def load_data(mode='short'):
@@ -63,6 +65,27 @@ def load_data(mode='short'):
     return pd.DataFrame(rows)
 
 
+def sample_freshness(wide, as_of=None):
+    """Return whether the newest factor sample can describe current health."""
+    if wide.empty or 'date' not in wide:
+        return {'fresh': False, 'latest': None, 'age_trading_days': None,
+                'reason': '无因子样本'}
+    latest = str(wide['date'].max())[:10]
+    as_of = str(as_of or beijing_now().date().isoformat())[:10]
+    days = trading_days(latest, as_of)
+    if days is None:
+        return {'fresh': False, 'latest': latest, 'age_trading_days': None,
+                'reason': f'交易日历无法确认 {latest} 至 {as_of}'}
+    age = sum(1 for day in days if str(day)[:10] > latest)
+    return {
+        'fresh': age <= MAX_SAMPLE_STALENESS_TRADING_DAYS,
+        'latest': latest,
+        'age_trading_days': age,
+        'reason': None if age <= MAX_SAMPLE_STALENESS_TRADING_DAYS
+        else f'最新样本距今 {age} 个交易日，超过 {MAX_SAMPLE_STALENESS_TRADING_DAYS} 日上限',
+    }
+
+
 def diag_distinction(wide, recent_days: int = 5):
     """1. 因子区分度。
 
@@ -79,10 +102,14 @@ def diag_distinction(wide, recent_days: int = 5):
         detail = []
         for f in FACTORS:
             col = f + '_raw'
-            s = w[col].dropna()
+            # 中性 raw_score 仍会为 50，但 data_available=False 表示该因子没有
+            # 有效输入；把这些占位分数纳入“恒值”判断会把缺测误报成退化。
+            available = w[f + '_avail'].fillna(False).astype(bool)
+            s = w.loc[available, col].dropna()
             if s.empty:
                 continue
             nunique = s.nunique()
+            unique_ratio = nunique / len(s)
             mode_val = s.mode().iloc[0] if not s.mode().empty else np.nan
             mode_ratio = (s == mode_val).mean()
             flag = ''
@@ -90,15 +117,16 @@ def diag_distinction(wide, recent_days: int = 5):
                 flag = '（稀疏因子豁免）'
             elif len(s) < MIN_SAMPLES_FOR_CONST:
                 flag = f'（样本不足 <{MIN_SAMPLES_FOR_CONST}，无法判定恒值）'
-            elif mode_ratio > 0.40:
-                flag = ' ⚠️ 恒值!'
+            elif mode_ratio > 0.40 and unique_ratio <= 0.10:
+                flag = ' ⚠️ 退化!'
                 has_const = True
                 detail.append(f)
             _std = s.std()
             _std_str = f'{_std:6.2f}' if (_std == _std) else '   —  '
             print(f"  {f:16s} n={len(s):3d}  nunique={nunique:3d}  std={_std_str}  "
                   f"min={s.min():6.1f}  max={s.max():6.1f}  "
-                  f"众数={mode_val:.1f}(占{mode_ratio*100:.0f}%){flag}")
+                  f"众数={mode_val:.1f}(占{mode_ratio*100:.0f}%) "
+                  f"唯一值率={unique_ratio*100:.0f}%{flag}")
         return has_const, detail
 
     print("=" * 70)
@@ -251,6 +279,10 @@ def main():
     print(f"\n📊 因子诊断报告（{args.mode} 模式）")
     print(f"样本: {len(wide)} 条, 交易日: {wide['date'].nunique()} 个 "
           f"({wide['date'].min()} ~ {wide['date'].max()})")
+    freshness = sample_freshness(wide)
+    if not freshness['fresh']:
+        print(f"⚠️ 样本时效不足：{freshness['reason']}；以下只作历史诊断，"
+              "不能声明当前数据源健康或故障")
     print()
 
     has_const_window, has_const_recent = diag_distinction(wide)
@@ -261,15 +293,17 @@ def main():
     print()
     # 2026-09-22：退出码以**最近 5 个交易日**为准（长窗口会覆盖历史 bug 期，
     # 用它决定退出码会让自动化把"已修复的历史问题"误判为当前故障）。
+    if not freshness['fresh']:
+        sys.exit(3)
     if has_const_recent:
-        print("⚠️ 最近 5 个交易日检出恒值因子（>40% 样本为同一分值）"
+        print("⚠️ 最近 5 个交易日检出退化因子（众数占比 >40% 且唯一值率 ≤10%）"
               "— 当前数据源疑似断供或字段漏解析")
         sys.exit(2)
     if has_const_window:
-        print("ℹ️ 30 日窗口检出恒值因子，但最近 5 个交易日正常"
+        print("ℹ️ 30 日窗口检出退化因子，但最近 5 个交易日正常"
               "→ 属历史坏数据期残留，不判为当前故障（rc=0）")
         sys.exit(0)
-    print("✅ 未检测到恒值因子")
+    print("✅ 未检测到退化因子")
     sys.exit(0)
 
 

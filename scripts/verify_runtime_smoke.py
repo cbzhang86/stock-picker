@@ -1,11 +1,28 @@
 # -*- coding: utf-8 -*-
-"""全模块导入 + 动态冒烟（只读项目数据，可写临时缓存）。
+"""全模块导入 + 动态冒烟（仅允许在隔离项目副本运行）。
 
 目的：抓"修复后引入的新问题"——静态审查看不到的运行期炸点。
+
+请通过 ``python scripts/verify_v5_isolated.py --suite smoke`` 调用。本脚本会
+读取真实缓存并写报告/缓存，拒绝在 Git 工作区直接执行。
 """
 import sys, os, io, traceback, json, math, importlib
+from pathlib import Path
 
-ROOT = r'C:\Users\Administrator\Documents\stock-picker-v2'
+ROOT = str(Path(__file__).resolve().parent.parent)
+_authorized_root = os.environ.get('STOCK_PICKER_ISOLATED_TEST_ROOT', '')
+_root_path = Path(ROOT).resolve()
+try:
+    _authorized = bool(_authorized_root) and Path(_authorized_root).resolve() == _root_path
+except (OSError, ValueError):
+    _authorized = False
+if not _authorized or (_root_path / '.git').exists():
+    print(
+        'REFUSED: verify_runtime_smoke.py 只能在 verify_v5_isolated.py 创建的'
+        '隔离副本运行；请执行 python scripts/verify_v5_isolated.py --suite smoke',
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 os.environ['PYTHONUTF8'] = '1'
@@ -25,18 +42,17 @@ def check(label, cond, detail=''):
         W(f'FAIL  {label} {detail}')
 
 
-# ── 1. 全模块导入 ─────────────────────────────────────────
-SKIP = {'test_data_pipeline', '_backfill_measure', '_bf_diff', 'postmortem',
-        'prefetch_kline_fullmarket', 'prefetch_tdx', 'backfill_hot_stocks',
-        'backup_predictions', 'daily_job'}
+# ── 1. 运行库模块导入 ─────────────────────────────────────
+# scripts/ 下有历史命令文件在 import 时直接执行数据库诊断、网络访问或长循环，
+# tests/ 也不是运行库。它们由 py_compile / unittest / 下方显式 CLI 冒烟覆盖，不能
+# 当作 import-safe 模块批量执行。
+IMPORT_PACKAGES = ('core', 'strategies', 'reports', 'feedback')
 mods = []
-for sub in ('core', 'strategies', 'reports', 'feedback', 'scripts', 'tests'):
+for sub in IMPORT_PACKAGES:
     d = os.path.join(ROOT, sub)
     for f in sorted(os.listdir(d)):
         if f.endswith('.py') and not f.startswith('__'):
             name = f[:-3]
-            if name in SKIP:
-                continue
             mods.append((sub, name))
 imp_fail = []
 for sub, name in mods:
@@ -161,6 +177,14 @@ try:
                              'sell': {'take_profit': 0.02, 'stop_loss': -0.02,
                                       'time_stop_days': 3},
                              'sizing_mode': 'normalized'})
+        # 真正限制到上面选出的 6 只缓存证券。旧实现虽然查出了 codes，却没有传给
+        # BacktestEngine，实际会载入全市场并跑数分钟至数十分钟，失去“冒烟”意义。
+        be.data_engine._get_all_codes = lambda: list(codes)
+        import pandas as _pd
+        be.data_engine.get_all_quotes = lambda: _pd.DataFrame({
+            'code': list(codes),
+            'name': [f'smoke-{code}' for code in codes],
+        })
         res = be.run(mode='short', start_date='2026-09-01', end_date='2026-09-18')
         tr = getattr(res, 'total_trades', None)
         dd = getattr(res, 'max_drawdown', None)
@@ -182,16 +206,17 @@ try:
     dirty = [{'code': None, 'name': 'x', 'score': float('nan'), 'allocation_pct': None,
               'shadow': True, 'shadow_reason': 'r'},
              {'skip_reason': '极端市况'},]
-    t = generate_market_briefing(dirty, mode='short', source_status={})
+    t = generate_market_briefing(dirty, mode='short', source_status={}, long_recs=[])
     check('简报接受脏输入', isinstance(t, str) and len(t) > 50, f'len={len(t)}')
     check('简报无 nan 字面量', 'nan%' not in t and '+nan' not in t, '')
-    t2 = generate_market_briefing([], mode='short', source_status=None)
+    t2 = generate_market_briefing([], mode='short', source_status=None, long_recs=[])
     check('简报空输入 + 无快照', isinstance(t2, str) and '数据源状态不可用' in t2, '')
     t3 = generate_market_briefing([{'code': '600000', 'name': '浦发', 'score': 75.0,
                                     'allocation_pct': 40.0}], mode='short',
                                   source_status={'tencent_quote': {
                                       'available': False, 'last_error': 'timeout',
-                                      'label': '腾讯实时行情'}})
+                                      'label': '腾讯实时行情'}},
+                                  long_recs=[])
     check('简报降级警示位置正确',
           t3.index('数据源降级警示') < t3.index('市场概览'), '')
 except Exception:
@@ -212,7 +237,10 @@ try:
     r = subprocess.run([sys.executable, 'scripts/factor_diag.py', '--mode', 'short'],
                        capture_output=True, text=True, encoding='utf-8',
                        errors='replace', timeout=120, cwd=ROOT)
-    check('factor_diag 可运行', r.returncode == 0, f'rc={r.returncode} {r.stdout[-80:]!r}')
+    check('factor_diag CLI 契约可运行', r.returncode in (0, 1, 2, 3),
+          f'rc={r.returncode} {r.stdout[-80:]!r}')
+    if r.returncode != 0:
+        W(f'WARN  factor_diag 数据状态 rc={r.returncode}（1=无数据/2=退化/3=过期）')
 except Exception as e:
     check('factor_diag', False, f'{type(e).__name__}: {e}')
 
@@ -294,3 +322,4 @@ out = '\n'.join(buf)
 io.open(os.path.join(ROOT, 'data', 'cache', '_smoke.out'), 'w', encoding='utf-8').write(out)
 print(out[-3000:])
 print(f'\nTOTAL PASS {ok} FAIL {bad}')
+raise SystemExit(1 if bad else 0)

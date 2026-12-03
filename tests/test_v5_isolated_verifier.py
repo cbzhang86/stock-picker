@@ -1,4 +1,6 @@
+import ast
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -67,7 +69,7 @@ class TestV5IsolatedVerifier(unittest.TestCase):
             self.assertEqual((source / "README.md").read_text(encoding="utf-8"), "source")
             self.assertEqual(sidecars_before, sidecars_after)
 
-    def test_plan_mode_is_read_only_and_lists_both_suites(self):
+    def test_plan_mode_is_read_only_and_lists_all_suites(self):
         script = PROJECT_ROOT / "scripts" / "verify_v5_isolated.py"
         before = {path.name for path in Path(tempfile.gettempdir()).glob("stock-picker-v5-*")}
         result = subprocess.run(
@@ -82,8 +84,39 @@ class TestV5IsolatedVerifier(unittest.TestCase):
         after = {path.name for path in Path(tempfile.gettempdir()).glob("stock-picker-v5-*")}
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
-        self.assertEqual([suite["name"] for suite in payload["suites"]], ["v5", "full"])
+        self.assertEqual(
+            [suite["name"] for suite in payload["suites"]],
+            ["v5", "full", "smoke"],
+        )
         self.assertEqual(before, after)
+
+    def test_runtime_smoke_refuses_git_worktree_without_isolation_token(self):
+        script = PROJECT_ROOT / "scripts" / "verify_runtime_smoke.py"
+        env = os.environ.copy()
+        env.pop("STOCK_PICKER_ISOLATED_TEST_ROOT", None)
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("REFUSED", result.stderr)
+
+    def test_runtime_smoke_bulk_imports_only_runtime_packages(self):
+        script = PROJECT_ROOT / "scripts" / "verify_runtime_smoke.py"
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "IMPORT_PACKAGES":
+                        values[target.id] = ast.literal_eval(node.value)
+        self.assertEqual(values["IMPORT_PACKAGES"], ("core", "strategies", "reports", "feedback"))
 
 
 if __name__ == "__main__":

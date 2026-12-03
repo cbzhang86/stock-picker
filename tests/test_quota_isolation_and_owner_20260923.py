@@ -214,7 +214,10 @@ class TestA3VisibilityInBriefing(unittest.TestCase):
                                    'last_error': 'AShareHub 已达本地安全闸门(90/100)，预算受限',
                                    'label': '概念板块(AShareHub)'},
         }
-        txt = generate_market_briefing([], mode='short', source_status=snap)
+        # 本用例只验证预算提示渲染；显式传空长线结果，避免默认路径发起
+        # LongTermStrategy 全市场实时补数，污染测试配额并把单测拖到数分钟。
+        txt = generate_market_briefing([], mode='short', source_status=snap,
+                                       long_recs=[])
         self.assertIn('数据源预算受限', txt)
         self.assertIn('概念板块(AShareHub)', txt)
 
