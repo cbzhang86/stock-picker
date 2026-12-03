@@ -230,6 +230,8 @@ class ProductionRunnerTests(unittest.TestCase):
             path=self.root / 'rolling.json', audit_fn=audit)
         self.assertEqual(captured['args'][2:4], (date(2026, 12, 1), date(2026, 12, 2)))
         self.assertEqual(captured['kwargs']['minimum_trading_days'], 5)
+        self.assertEqual(captured['kwargs']['model_evidence_path'],
+                         self.root / 'data' / 'run_state' / 'v5_model_release_evidence.json')
 
     def test_daemon_acceptance_rejects_corrupt_receipt_with_clear_error(self):
         self.receipts.mkdir(parents=True)

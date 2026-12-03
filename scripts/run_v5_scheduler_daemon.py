@@ -28,6 +28,7 @@ RECEIPTS = ROOT / 'data' / 'run_state' / 'v5_scheduler'
 LOGS = ROOT / 'data' / 'logs'
 HEARTBEAT = ROOT / 'data' / 'run_state' / 'v5_scheduler_daemon.json'
 ACCEPTANCE = ROOT / 'data' / 'run_state' / 'v5_acceptance_latest.json'
+MODEL_EVIDENCE = ROOT / 'data' / 'run_state' / 'v5_model_release_evidence.json'
 PREWARM_STATE = ROOT / 'data' / 'run_state' / 'v5_universe_prewarm.json'
 MAX_ATTEMPTS_PER_DAY = 3
 RETRY_SECONDS = 120
@@ -184,7 +185,7 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
 
 
 def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
-                              path=ACCEPTANCE, audit_fn=None):
+                              path=ACCEPTANCE, model_evidence_path=None, audit_fn=None):
     """Audit the rolling production period; failure never converts a run to success."""
     if audit_fn is None:
         from scripts.audit_v5_production_acceptance import audit_production_acceptance
@@ -199,8 +200,11 @@ def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
                       and row.get('exit_code') == 0 and row.get('scheduled_date')
                       and row['scheduled_date'] <= day.isoformat()]
     start = min(completed_days) if completed_days else day
+    if model_evidence_path is None:
+        model_evidence_path = Path(root) / 'data' / 'run_state' / MODEL_EVIDENCE.name
     report = audit_fn(receipts_dir, Path(root) / 'data' / 'cache' / 'intraday_quotes_v5.db',
                       start, day, minimum_trading_days=5,
+                      model_evidence_path=model_evidence_path,
                       shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db')
     _atomic_json(path, report)
     return {key: report.get(key) for key in
