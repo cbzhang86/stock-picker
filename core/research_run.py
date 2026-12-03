@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
@@ -10,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from core.ledger_metrics import performance_from_ledger
+from core.execution_costs_v5 import OrderFeeAccumulator, fee_schedule
 from core.ledger_store import load_ledger, save_ledger
 from core.quote_replay import audit_halted_marks, replay
 from core.recommendation_cohort_v5 import reconcile_signals
@@ -103,8 +105,9 @@ def run_research(events, initial_cash, is_trading_day, fee_for_fill, *, db_path,
     required = {'data_source', 'data_hash', 'strategy_version', 'execution_model', 'cost_model'}
     if not isinstance(metadata, dict) or not required <= set(metadata) or any(not metadata[k] for k in required):
         raise ValueError('研究记录缺少数据、策略、执行或成本版本')
-    if {'signal_cohort_v5', 'observed_orders_v5', 'session_halts_v5'} & metadata.keys():
-        raise ValueError('信号清单、委托行情及停牌存档由研究回放生成')
+    if {'signal_cohort_v5', 'observed_orders_v5', 'session_halts_v5',
+            'cost_schedule_v5'} & metadata.keys():
+        raise ValueError('信号清单、委托行情、费用费率及停牌存档由研究回放生成')
     halts = index_session_halts(session_halts, is_trading_day)
     cohort = None if signals is None else [verified_signal_fields(signal, is_trading_day) for signal in signals]
     declared = {} if cohort is None else {(row['code'], row['signal_time']): row for row in cohort}
@@ -135,6 +138,13 @@ def run_research(events, initial_cash, is_trading_day, fee_for_fill, *, db_path,
     if 'signal_evidence' in metadata and metadata['signal_evidence'] != signal_records:
         raise ValueError('声明的信号证据与回放事件不一致')
     metadata = {**metadata, 'events_sha256': digest, 'signal_evidence': signal_records}
+    if isinstance(fee_for_fill, Mapping) and fee_for_fill:
+        accumulators = list(fee_for_fill.values())
+        if all(isinstance(item, OrderFeeAccumulator) for item in accumulators):
+            schedules = [fee_schedule(item) for item in accumulators]
+            if any(item != schedules[0] for item in schedules[1:]):
+                raise ValueError('同一研究运行使用了不一致的费用费率表')
+            metadata['cost_schedule_v5'] = schedules[0]
     observations = {}
 
     def observe(order_id, evidence):

@@ -72,3 +72,27 @@ class OrderFeeAccumulator:
         self.commission_charged = trial.commission_charged
         self.transfer_charged = trial.transfer_charged
         self.stamp_charged = trial.stamp_charged
+
+
+def fee_schedule(accumulator):
+    """Return the immutable rates needed to reproduce an order's fees."""
+    if not isinstance(accumulator, OrderFeeAccumulator):
+        raise ValueError('费用状态类型无效')
+    return {
+        'version': 1,
+        'commission_rate': str(accumulator.commission_rate),
+        'minimum_commission': str(accumulator.minimum),
+        'transfer_rate': str(accumulator.transfer_rate),
+        'stamp_rate': str(accumulator.stamp_rate),
+    }
+
+
+def accumulator_from_schedule(side, schedule):
+    """Build a fresh accumulator from a stored, strictly versioned schedule."""
+    required = {'version', 'commission_rate', 'minimum_commission',
+                'transfer_rate', 'stamp_rate'}
+    if not isinstance(schedule, dict) or set(schedule) != required or schedule.get('version') != 1:
+        raise ValueError('费用费率表无效')
+    return OrderFeeAccumulator(side, schedule['commission_rate'],
+                               schedule['minimum_commission'],
+                               schedule['transfer_rate'], schedule['stamp_rate'])

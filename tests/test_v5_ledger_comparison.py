@@ -90,3 +90,12 @@ class LedgerComparisonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare_ledger_runs(path, 'candidate', 'base', is_trading_day=lambda d: True,
                                     execution_verified=True, point_in_time_verified=True)
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute('update ledger_runs_v5 set metadata=? where run_id=?',
+                             (json.dumps({**meta, 'cost_schedule_v5': {
+                                 'version': 1, 'commission_rate': '0.0003',
+                                 'minimum_commission': '5', 'transfer_rate': '0.00001',
+                                 'stamp_rate': '0.0005'}}), 'candidate'))
+            with self.assertRaisesRegex(ValueError, '冻结费用费率表'):
+                compare_ledger_runs(path, 'candidate', 'base', is_trading_day=lambda d: True,
+                                    execution_verified=True, point_in_time_verified=True)

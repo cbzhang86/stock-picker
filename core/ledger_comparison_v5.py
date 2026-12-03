@@ -30,6 +30,8 @@ def compare_ledger_runs(db_path, candidate_id, baseline_id, *, is_trading_day,
     for key in ('data_source', 'data_hash', 'execution_model', 'cost_model'):
         if not candidate_meta.get(key) or candidate_meta.get(key) != baseline_meta.get(key):
             raise ValueError(f'基准与候选的 {key} 缺失或不一致')
+    if candidate_meta.get('cost_schedule_v5') != baseline_meta.get('cost_schedule_v5'):
+        raise ValueError('基准与候选的冻结费用费率表不一致')
     if not candidate_meta.get('strategy_version') or not baseline_meta.get('strategy_version'):
         raise ValueError('研究记录缺少策略版本')
     if candidate_meta.get('session_halts_v5') != baseline_meta.get('session_halts_v5'):

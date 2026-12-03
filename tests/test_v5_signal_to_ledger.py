@@ -105,10 +105,30 @@ class SignalToLedgerTests(unittest.TestCase):
             self.assertEqual(audit['t1_discipline']['cohorts'][0]['t1_sold_shares'], 100)
             with closing(sqlite3.connect(path)) as conn:
                 metadata = json.loads(conn.execute('select metadata from ledger_runs_v5').fetchone()[0])
+                self.assertEqual(metadata['cost_schedule_v5'], {
+                    'version': 1, 'commission_rate': '0', 'minimum_commission': '5',
+                    'transfer_rate': '0', 'stamp_rate': '0'})
                 self.assertEqual(metadata['signal_evidence'][0]['source'], 'synthetic')
                 self.assertEqual(metadata['signal_evidence'][0]['quote_available_at'],
                                  (t-timedelta(seconds=1)).isoformat())
                 self.assertEqual(audit_execution_evidence(restored, metadata, lambda day: True)['issues'], [])
+                bad_costs = {**metadata, 'cost_schedule_v5': {
+                    **metadata['cost_schedule_v5'], 'minimum_commission': '0'}}
+                self.assertTrue(audit_execution_evidence(
+                    restored, bad_costs, lambda day: True)['fills_without_fee_breakdown'])
+            with self.assertRaisesRegex(ValueError, '费用费率'):
+                run_research(events, 10000, lambda day: True,
+                             {side: OrderFeeAccumulator(side, 0, minimum, 0, 0)
+                              for side, minimum in (('buy', 5), ('sell', 6))},
+                             db_path=path, run_id='bad_costs', metadata=meta, signals=signals,
+                             risk_for_order=lambda ledger, order, event: [])
+            with self.assertRaisesRegex(ValueError, '由研究回放生成'):
+                run_research(events, 10000, lambda day: True,
+                             {side: OrderFeeAccumulator(side, 0, 5, 0, 0)
+                              for side in ('buy', 'sell')},
+                             db_path=path, run_id='declared_costs',
+                             metadata={**meta, 'cost_schedule_v5': metadata['cost_schedule_v5']},
+                             signals=signals, risk_for_order=lambda ledger, order, event: [])
             altered = list(events)
             altered[0] = {**buy_event, 'signal_evidence': {**signal, 'price': 8}}
             with self.assertRaises(ValueError):

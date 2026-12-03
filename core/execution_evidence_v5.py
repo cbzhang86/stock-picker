@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from core.ashare_session import continuous_session_end
+from core.execution_costs_v5 import accumulator_from_schedule
 from core.ledger_metrics import audit_marked_equity
 from core.quote_replay import audit_halted_marks
 from core.research_run import verify_saved_signal_cohort, verify_saved_session_halts
@@ -38,14 +39,21 @@ def _observed_order(order, recorded):
         return False
 
 
-def _cost_breakdown_valid(order, fill):
+def _cost_breakdown_valid(order, fill, schedule):
     fees = fill.get('fee_components', {})
     required = ('commission', 'transfer', 'stamp', 'total')
     if any(not isinstance(fees.get(key), Decimal) or not fees[key].is_finite() or fees[key] < 0
            for key in required):
         return False
-    return (sum(fees[key] for key in required[:3]) == fees['total'] == fill['fee'] and
-            (order.side != 'buy' or fees['stamp'] == 0))
+    if not (sum(fees[key] for key in required[:3]) == fees['total'] == fill['fee'] and
+            (order.side != 'buy' or fees['stamp'] == 0)):
+        return False
+    try:
+        accumulator = accumulator_from_schedule(order.side, schedule)
+        accumulator.replay_fills(order.fills)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    return True
 
 
 def audit_execution_evidence(ledger, metadata, is_trading_day):
@@ -74,6 +82,7 @@ def audit_execution_evidence(ledger, metadata, is_trading_day):
         issues.append('存在无法对应到账本的盘口观察')
 
     quote_gaps, cost_gaps = [], []
+    schedule = metadata.get('cost_schedule_v5')
     for order in ledger.orders.values():
         for sequence, fill in enumerate(order.fills):
             key = {'order_id': order.order_id, 'fill_sequence': sequence}
@@ -82,12 +91,12 @@ def audit_execution_evidence(ledger, metadata, is_trading_day):
                     fill.get('quote_available_at') != fill['time'] or not _quote_evidence_valid(
                         order, fill, fill.get('quote_time'), fill.get('quote_available_at'), fill.get('rule_checked_at'))):
                 quote_gaps.append(key)
-            if not _cost_breakdown_valid(order, fill):
+            if not _cost_breakdown_valid(order, fill, schedule):
                 cost_gaps.append(key)
     if quote_gaps:
         issues.append('部分成交缺少盘口源、数量单位或时点证据')
     if cost_gaps:
-        issues.append('部分成交缺少可核对的费用分项')
+        issues.append('部分成交缺少可按冻结费率重放的费用分项')
     missing_t1 = []
     missing_after_halt = []
     t1_halts = []
