@@ -70,8 +70,12 @@ class ProductionAcceptanceTests(unittest.TestCase):
         report = audit_production_acceptance(
             self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
             minimum_trading_days=1, trading_day_fn=lambda _: True,
-            model_evidence_path=self._evidence(), model_gate_reasons=[])
+            model_evidence_path=self._evidence(), model_gate_reasons=[],
+            shadow_db=self.root / 'missing-shadow.db')
         self.assertTrue(report['production_ready'])
+        self.assertEqual(report['shadow_maturity']['status'], 'unavailable')
+        self.assertFalse(report['shadow_maturity']['execution_verified'])
+        self.assertFalse(report['shadow_maturity']['costs_applied'])
 
     def test_ineligible_or_stale_snapshot_blocks_formal_data(self):
         self._day()

@@ -204,6 +204,42 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertEqual(summary, {key: expected[key] for key in summary})
         self.assertEqual(json.loads(path.read_text(encoding='utf-8')), expected)
 
+    def test_daemon_acceptance_accumulates_from_first_successful_run(self):
+        for index, day in enumerate(('2026-12-01', '2026-12-02')):
+            briefing, digest = self._briefing(day)
+            write_receipt(self.receipts, {
+                'version': 1,
+                'run_id': f'40000000-0000-0000-0000-00000000000{index}',
+                'scheduled_date': day, 'phase': 'finished',
+                'outcome': 'briefing_ready', 'exit_code': 0,
+                'started_at_beijing': day + 'T14:50:00',
+                'finished_at_beijing': day + 'T14:50:10',
+                'host_status': 'reference', 'briefing_path': str(briefing),
+                'briefing_sha256': digest,
+            })
+        captured = {}
+        expected = {'reference_service_ready': False, 'formal_data_ready': False,
+                    'model_ready': False, 'production_ready': False, 'version': 1}
+
+        def audit(*args, **kwargs):
+            captured['args'], captured['kwargs'] = args, kwargs
+            return expected
+
+        write_acceptance_snapshot(
+            date(2026, 12, 2), root=self.root, receipts_dir=self.receipts,
+            path=self.root / 'rolling.json', audit_fn=audit)
+        self.assertEqual(captured['args'][2:4], (date(2026, 12, 1), date(2026, 12, 2)))
+        self.assertEqual(captured['kwargs']['minimum_trading_days'], 5)
+
+    def test_daemon_acceptance_rejects_corrupt_receipt_with_clear_error(self):
+        self.receipts.mkdir(parents=True)
+        broken = self.receipts / '2026-12-02_broken.json'
+        broken.write_text('{broken', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, r'调度回执不可解析.*broken.json'):
+            write_acceptance_snapshot(
+                date(2026, 12, 2), root=self.root, receipts_dir=self.receipts,
+                path=self.root / 'rolling.json', audit_fn=lambda *args, **kwargs: {})
+
     def test_scheduled_eod_persists_exact_quote_snapshot_and_blocks_on_failure(self):
         import pandas as pd
         frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261202145000',

@@ -132,6 +132,25 @@ def _model_evidence(path, *, minimum_oos_days):
     return not reasons, reasons, evidence
 
 
+def _shadow_maturity(intraday_db, shadow_db, start, end, trading_day_fn):
+    """Report frozen score maturity without treating quote proxies as release evidence."""
+    try:
+        from core.intraday_oos_panel_v5 import build_t1_quote_panel
+        from core.tail_shadow_evaluation_v5 import join_shadow_scores, summarize_shadow_models
+        panel = build_t1_quote_panel(intraday_db, start, end,
+                                     is_trading_day=trading_day_fn)
+        joined = join_shadow_scores(shadow_db, panel)
+        summary = summarize_shadow_models(joined, top_n=5)
+    except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+        return {'status': 'unavailable', 'reason': str(exc), 'top_n': 5,
+                'models': [], 'execution_verified': False, 'costs_applied': False}
+    records = summary.astype(object).where(summary.notna(), None).to_dict('records')
+    return {'status': 'available', 'reason': None, 'top_n': 5,
+            'models': records, 'execution_verified': False,
+            'costs_applied': False,
+            'notice': '报价代理成熟度，不参与 production_ready；需统一账本成交与成本证据。'}
+
+
 def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 minimum_trading_days=5, minimum_oos_days=60,
                                 min_fresh_coverage=0.98, max_age_seconds=120,
@@ -168,6 +187,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
     formal_data_ready = (len(days) >= minimum_trading_days and not unknown and not receipt_errors
                          and not snapshot_errors and all(row['status'] == 'verified' for row in snapshots))
     shadow_days = []
+    shadow_maturity = None
     if shadow_db is not None:
         from core.tail_shadow_audit_v5 import audit_tail_shadow_collection
         for day in days:
@@ -175,6 +195,8 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             row = ({'status': 'receipt_missing'} if receipt is None else
                    audit_tail_shadow_collection(intraday_db, shadow_db, receipt['run_id']))
             shadow_days.append({'date': day.isoformat(), **row})
+        shadow_maturity = _shadow_maturity(
+            intraday_db, shadow_db, start, end, trading_day_fn)
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:
@@ -190,6 +212,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             'scheduler': scheduler, 'snapshot_days': snapshots,
             'snapshot_errors': snapshot_errors, 'calendar_unknown_days': unknown,
             'shadow_research_days': shadow_days,
+            'shadow_maturity': shadow_maturity,
             'model_gate_reasons': list(model_gate_reasons),
             'model_evidence_reasons': evidence_reasons,
             'model_evidence_summary': evidence,

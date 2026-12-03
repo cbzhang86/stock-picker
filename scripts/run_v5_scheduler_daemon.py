@@ -185,12 +185,22 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
 
 def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
                               path=ACCEPTANCE, audit_fn=None):
-    """Audit the just-finished day; failure never converts a run to success."""
+    """Audit the rolling production period; failure never converts a run to success."""
     if audit_fn is None:
         from scripts.audit_v5_production_acceptance import audit_production_acceptance
         audit_fn = audit_production_acceptance
+    receipts, errors = load_receipts(receipts_dir)
+    if errors:
+        details = '; '.join(f"{row.get('path', '?')}: {row.get('error', '未知错误')}"
+                            for row in errors)
+        raise ValueError('调度回执不可解析: ' + details)
+    completed_days = [datetime.fromisoformat(row['scheduled_date']).date() for row in receipts
+                      if row.get('phase') == 'finished' and row.get('outcome') == 'briefing_ready'
+                      and row.get('exit_code') == 0 and row.get('scheduled_date')
+                      and row['scheduled_date'] <= day.isoformat()]
+    start = min(completed_days) if completed_days else day
     report = audit_fn(receipts_dir, Path(root) / 'data' / 'cache' / 'intraday_quotes_v5.db',
-                      day, day, minimum_trading_days=1,
+                      start, day, minimum_trading_days=5,
                       shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db')
     _atomic_json(path, report)
     return {key: report.get(key) for key in
