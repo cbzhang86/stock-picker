@@ -155,7 +155,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 minimum_trading_days=5, minimum_oos_days=60,
                                 min_fresh_coverage=0.98, max_age_seconds=120,
                                 model_evidence_path=None, shadow_db=None, trading_day_fn=None,
-                                model_gate_reasons=None):
+                                shadow_start=None, model_gate_reasons=None):
     if not 0 < min_fresh_coverage <= 1 or max_age_seconds <= 0:
         raise ValueError('快照覆盖率或时效阈值无效')
     if trading_day_fn is None:
@@ -195,8 +195,13 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             row = ({'status': 'receipt_missing'} if receipt is None else
                    audit_tail_shadow_collection(intraday_db, shadow_db, receipt['run_id']))
             shadow_days.append({'date': day.isoformat(), **row})
+        shadow_start = shadow_start or start
+        if shadow_start > start or shadow_start > end:
+            raise ValueError('影子评分起始日期无效')
         shadow_maturity = _shadow_maturity(
-            intraday_db, shadow_db, start, end, trading_day_fn)
+            intraday_db, shadow_db, shadow_start, end, trading_day_fn)
+        shadow_maturity['start'] = shadow_start.isoformat()
+        shadow_maturity['end'] = end.isoformat()
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:

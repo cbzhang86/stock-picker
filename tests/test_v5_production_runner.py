@@ -232,6 +232,39 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertEqual(captured['kwargs']['minimum_trading_days'], 5)
         self.assertEqual(captured['kwargs']['model_evidence_path'],
                          self.root / 'data' / 'run_state' / 'v5_model_release_evidence.json')
+        self.assertEqual(captured['kwargs']['shadow_start'], date(2026, 12, 1))
+
+    def test_daemon_acceptance_uses_latest_five_trading_days_but_keeps_long_shadow_history(self):
+        days = ('2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04',
+                '2026-12-07', '2026-12-08', '2026-12-09')
+        for index, day in enumerate(days):
+            briefing, digest = self._briefing(day)
+            write_receipt(self.receipts, {
+                'version': 1,
+                'run_id': f'50000000-0000-0000-0000-{index:012d}',
+                'scheduled_date': day, 'phase': 'finished',
+                'outcome': 'briefing_ready', 'exit_code': 0,
+                'started_at_beijing': day + 'T14:50:00',
+                'finished_at_beijing': day + 'T14:50:10',
+                'host_status': 'reference', 'briefing_path': str(briefing),
+                'briefing_sha256': digest,
+            })
+        captured = {}
+
+        def trading(day):
+            return day.weekday() < 5
+
+        def audit(*args, **kwargs):
+            captured['args'], captured['kwargs'] = args, kwargs
+            return {'reference_service_ready': False, 'formal_data_ready': False,
+                    'model_ready': False, 'production_ready': False}
+
+        write_acceptance_snapshot(
+            date(2026, 12, 9), root=self.root, receipts_dir=self.receipts,
+            path=self.root / 'rolling.json', trading_day_fn=trading, audit_fn=audit)
+        self.assertEqual(captured['args'][2:4], (date(2026, 12, 3), date(2026, 12, 9)))
+        self.assertEqual(captured['kwargs']['shadow_start'], date(2026, 12, 1))
+        self.assertIs(captured['kwargs']['trading_day_fn'], trading)
 
     def test_daemon_acceptance_rejects_corrupt_receipt_with_clear_error(self):
         self.receipts.mkdir(parents=True)

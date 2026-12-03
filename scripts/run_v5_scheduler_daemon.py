@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 import time as time_module
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +35,7 @@ RETRY_SECONDS = 120
 PREWARM_START = time(14, 25)
 PREWARM_END = time(14, 45)
 MAX_PREWARM_ATTEMPTS = 2
+ACCEPTANCE_TRADING_DAYS = 5
 
 
 def _now():
@@ -185,7 +186,8 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
 
 
 def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
-                              path=ACCEPTANCE, model_evidence_path=None, audit_fn=None):
+                              path=ACCEPTANCE, model_evidence_path=None,
+                              trading_day_fn=None, audit_fn=None):
     """Audit the rolling production period; failure never converts a run to success."""
     if audit_fn is None:
         from scripts.audit_v5_production_acceptance import audit_production_acceptance
@@ -199,13 +201,29 @@ def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
                       if row.get('phase') == 'finished' and row.get('outcome') == 'briefing_ready'
                       and row.get('exit_code') == 0 and row.get('scheduled_date')
                       and row['scheduled_date'] <= day.isoformat()]
-    start = min(completed_days) if completed_days else day
+    evidence_start = min(completed_days) if completed_days else day
+    if trading_day_fn is None:
+        from core.trading_calendar import is_trading_day_readonly
+        trading_day_fn = is_trading_day_readonly
+    cursor, recent = day, []
+    while cursor >= evidence_start and len(recent) < ACCEPTANCE_TRADING_DAYS:
+        state = trading_day_fn(cursor)
+        if state is True:
+            recent.append(cursor)
+        elif state is not False:
+            # Preserve the full observed period so the acceptance audit reports
+            # the unknown day instead of silently stepping around it.
+            recent = []
+            break
+        cursor -= timedelta(days=1)
+    start = min(recent) if len(recent) == ACCEPTANCE_TRADING_DAYS else evidence_start
     if model_evidence_path is None:
         model_evidence_path = Path(root) / 'data' / 'run_state' / MODEL_EVIDENCE.name
     report = audit_fn(receipts_dir, Path(root) / 'data' / 'cache' / 'intraday_quotes_v5.db',
-                      start, day, minimum_trading_days=5,
+                      start, day, minimum_trading_days=ACCEPTANCE_TRADING_DAYS,
                       model_evidence_path=model_evidence_path,
-                      shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db')
+                      shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db',
+                      shadow_start=evidence_start, trading_day_fn=trading_day_fn)
     _atomic_json(path, report)
     return {key: report.get(key) for key in
             ('reference_service_ready', 'formal_data_ready', 'model_ready', 'production_ready')}

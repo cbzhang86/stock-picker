@@ -76,6 +76,8 @@ class ProductionAcceptanceTests(unittest.TestCase):
         self.assertEqual(report['shadow_maturity']['status'], 'unavailable')
         self.assertFalse(report['shadow_maturity']['execution_verified'])
         self.assertFalse(report['shadow_maturity']['costs_applied'])
+        self.assertEqual(report['shadow_maturity']['start'], '2026-12-02')
+        self.assertEqual(report['shadow_maturity']['end'], '2026-12-02')
 
     def test_ineligible_or_stale_snapshot_blocks_formal_data(self):
         self._day()
