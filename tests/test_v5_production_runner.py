@@ -11,8 +11,9 @@ from core.scheduler_receipts_v5 import load_receipts, successful_receipt, write_
 from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
-from scripts.run_v5_scheduler_daemon import (daemon_tick, prewarm_decision,
-                                             scheduler_decision, write_acceptance_snapshot)
+from scripts.run_v5_scheduler_daemon import (acceptance_snapshot_needed, daemon_tick,
+                                             prewarm_decision, scheduler_decision,
+                                             write_acceptance_snapshot)
 from scripts.eod_stock_picker import _collect_reference_quotes, _persist_scheduler_snapshot
 
 
@@ -203,6 +204,22 @@ class ProductionRunnerTests(unittest.TestCase):
             audit_fn=lambda *args, **kwargs: expected)
         self.assertEqual(summary, {key: expected[key] for key in summary})
         self.assertEqual(json.loads(path.read_text(encoding='utf-8')), expected)
+
+    def test_daemon_recovers_only_missing_or_stale_post_run_acceptance(self):
+        path = self.root / 'acceptance.json'
+        day = date(2026, 12, 2)
+        self.assertTrue(acceptance_snapshot_needed('run', day, path))
+        self.assertTrue(acceptance_snapshot_needed('already_complete', day, path))
+        self.assertFalse(acceptance_snapshot_needed('wait_for_window', day, path))
+        path.write_text(json.dumps({'version': 1, 'end': '2026-12-01',
+            'scheduler': {'days': []}}), encoding='utf-8')
+        self.assertTrue(acceptance_snapshot_needed('already_complete', day, path))
+        path.write_text(json.dumps({'version': 1, 'end': '2026-12-02',
+            'scheduler': {'days': [{'date': '2026-12-02',
+                                    'briefing_successes': 1}]}}), encoding='utf-8')
+        self.assertFalse(acceptance_snapshot_needed('already_complete', day, path))
+        path.write_text('{broken', encoding='utf-8')
+        self.assertTrue(acceptance_snapshot_needed('already_complete', day, path))
 
     def test_daemon_acceptance_accumulates_from_first_successful_run(self):
         for index, day in enumerate(('2026-12-01', '2026-12-02')):

@@ -229,6 +229,27 @@ def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
             ('reference_service_ready', 'formal_data_ready', 'model_ready', 'production_ready')}
 
 
+def acceptance_snapshot_needed(action, day, path=ACCEPTANCE):
+    """Recover a missing post-run audit once, without rewriting a current report."""
+    if action == 'run':
+        return True
+    if action != 'already_complete':
+        return False
+    try:
+        report = json.loads(Path(path).read_text(encoding='utf-8'))
+        rows = report['scheduler']['days']
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return True
+    if (not isinstance(report, dict) or report.get('version') != 1 or
+            report.get('end') != day.isoformat() or not isinstance(rows, list)):
+        return True
+    matching = [row for row in rows if isinstance(row, dict) and
+                row.get('date') == day.isoformat()]
+    return not (len(matching) == 1 and
+                type(matching[0].get('briefing_successes')) is int and
+                matching[0]['briefing_successes'] >= 1)
+
+
 def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     log_path = LOGS / 'v5_scheduler_daemon.log'
@@ -247,12 +268,21 @@ def main():
             now = _now()
             try:
                 action, detail = daemon_tick(now)
-                if action == 'run':
+                if acceptance_snapshot_needed(action, now.date()):
                     try:
-                        detail['acceptance'] = write_acceptance_snapshot(now.date())
+                        summary = write_acceptance_snapshot(now.date())
+                        if action == 'run':
+                            detail['acceptance'] = summary
+                        else:
+                            detail = {'run_id': detail, 'acceptance': summary,
+                                      'acceptance_recovered': True}
                     except Exception as exc:
-                        detail['acceptance_error'] = str(exc)
-                        logging.exception('本次运行后的 V5 验收审计失败')
+                        if action == 'run':
+                            detail['acceptance_error'] = str(exc)
+                        else:
+                            detail = {'run_id': detail, 'acceptance_error': str(exc),
+                                      'acceptance_recovered': True}
+                        logging.exception('V5 验收审计写入失败')
                 _atomic_json(HEARTBEAT, {'version': 1, 'pid': os.getpid(),
                                          'checked_at_beijing': now.isoformat(),
                                          'action': action, 'detail': detail})
