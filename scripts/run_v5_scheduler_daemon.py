@@ -88,14 +88,18 @@ def _fresh_universe(root, now):
 
 
 def prewarm_decision(now, *, root=ROOT, state_path=PREWARM_STATE,
-                     trading_day_fn=None, universe_fn=_fresh_universe):
+                     trading_day_fn=None, calendar_hint_fn=None,
+                     universe_fn=_fresh_universe):
     """Return one bounded prewarm action before 14:50 without changing state."""
     if not PREWARM_START <= now.time() < PREWARM_END:
         return None, None
     if trading_day_fn is None:
-        from core.trading_calendar import is_trading_day_readonly
+        from core.trading_calendar import cached_trading_day_hint, is_trading_day_readonly
         trading_day_fn = is_trading_day_readonly
+        calendar_hint_fn = calendar_hint_fn or cached_trading_day_hint
     state = trading_day_fn(now.date())
+    if state is None and calendar_hint_fn is not None and calendar_hint_fn(now.date()) is True:
+        state = True
     if state is not True:
         return 'prewarm_not_trading_day' if state is False else 'prewarm_calendar_unknown', None
     try:
@@ -151,11 +155,11 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
 def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                 run_fn=run_production, prewarm_state=PREWARM_STATE,
                 prewarm_fn=None, universe_fn=_fresh_universe, trading_day_fn=None,
-                now_fn=_now):
+                calendar_hint_fn=None, now_fn=_now):
     now = now or now_fn()
     prewarm_action, prewarm_detail = prewarm_decision(
         now, root=root, state_path=prewarm_state, trading_day_fn=trading_day_fn,
-        universe_fn=universe_fn)
+        calendar_hint_fn=calendar_hint_fn, universe_fn=universe_fn)
     if prewarm_action == 'prewarm_run':
         if prewarm_fn is None:
             from scripts.v5_shadow_job import run_job

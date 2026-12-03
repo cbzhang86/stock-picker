@@ -84,6 +84,50 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertEqual(child.call_count, 1)
         self.assertEqual(successful_receipt(self.receipts, date(2026, 12, 2))['run_id'], first['run_id'])
 
+    def test_stale_complete_calendar_still_allows_reference_briefing(self):
+        path, digest = self._briefing()
+        payload = {'version': 1, 'status': 'reference', 'briefing_path': str(path),
+                   'briefing_sha256': digest}
+        proc = MagicMock(returncode=0,
+                         stdout=HOST_BRIEFING_PREFIX + json.dumps(payload) + '\n', stderr='')
+        times = iter([datetime(2026, 12, 2, 14, 50), datetime(2026, 12, 2, 14, 51)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=None), \
+             patch('core.trading_calendar.cached_trading_day_hint', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', return_value=proc) as child:
+            code, row = run_production(root=self.root, receipts_dir=self.receipts,
+                                       logs_dir=self.logs, now_fn=lambda: next(times))
+        self.assertEqual((code, row['outcome'], row['host_status']),
+                         (0, 'briefing_ready', 'reference'))
+        self.assertEqual(row['reason'], 'stale_calendar_reference_only')
+        child.assert_called_once()
+
+    def test_stale_calendar_reference_fallback_rejects_formal_payload(self):
+        path, digest = self._briefing()
+        payload = {'version': 1, 'status': 'formal', 'briefing_path': str(path),
+                   'briefing_sha256': digest}
+        proc = MagicMock(returncode=0,
+                         stdout=HOST_BRIEFING_PREFIX + json.dumps(payload) + '\n', stderr='')
+        times = iter([datetime(2026, 12, 2, 14, 50), datetime(2026, 12, 2, 14, 51)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=None), \
+             patch('core.trading_calendar.cached_trading_day_hint', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', return_value=proc):
+            code, row = run_production(root=self.root, receipts_dir=self.receipts,
+                                       logs_dir=self.logs, now_fn=lambda: next(times))
+        self.assertEqual((code, row['outcome']), (1, 'failed'))
+        self.assertIn('只能生成参考简报', row['reason'])
+
+    def test_unknown_calendar_without_complete_hint_still_fails_closed(self):
+        child = MagicMock()
+        times = iter([datetime(2026, 12, 2, 14, 50), datetime(2026, 12, 2, 14, 51)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=None), \
+             patch('core.trading_calendar.cached_trading_day_hint', return_value=None), \
+             patch('scripts.run_v5_production.subprocess.run', child):
+            code, row = run_production(root=self.root, receipts_dir=self.receipts,
+                                       logs_dir=self.logs, now_fn=lambda: next(times))
+        self.assertEqual((code, row['outcome'], row['reason']),
+                         (3, 'calendar_unknown', 'trading_calendar_unavailable'))
+        child.assert_not_called()
+
     def test_failed_child_does_not_block_retry(self):
         failed = MagicMock(returncode=17, stdout='', stderr='failed')
         path, digest = self._briefing()
@@ -194,6 +238,13 @@ class ProductionRunnerTests(unittest.TestCase):
             datetime(2026, 12, 2, 14, 25, 30), root=self.root, state_path=state,
             universe_fn=lambda *_: None, trading_day_fn=lambda _: True)[0],
             'prewarm_retry_wait')
+
+    def test_stale_complete_calendar_hint_allows_reference_prewarm(self):
+        self.assertEqual(prewarm_decision(
+            datetime(2026, 12, 2, 14, 25), root=self.root,
+            state_path=self.root / 'prewarm.json', universe_fn=lambda *_: None,
+            trading_day_fn=lambda _: None, calendar_hint_fn=lambda _: True)[0],
+            'prewarm_run')
 
     def test_daemon_writes_post_run_acceptance_snapshot(self):
         path = self.root / 'acceptance.json'

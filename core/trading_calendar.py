@@ -88,6 +88,35 @@ def is_trading_day_readonly(day=None):
     return None if days is None else day in days
 
 
+def cached_trading_day_hint(day=None):
+    """Return a non-mutating stale-calendar hint for reference work only.
+
+    Unlike :func:`is_trading_day_readonly`, this deliberately ignores cache
+    age.  It still requires a structurally complete target year and therefore
+    must never authorize a formal recommendation, acceptance evidence, or a
+    historical signal write.  Its sole purpose is to avoid suppressing a
+    clearly labelled reference briefing while a calendar refresh is pending.
+    """
+    try:
+        target = _to_date(day)
+        with open(_CACHE_PATH, encoding='utf-8') as fh:
+            data = json.load(fh)
+        _to_date(data['updated'])
+        values = data['years'][str(target.year)]
+        year_days = []
+        for value in values:
+            parsed = _to_date(value)
+            if parsed.year != target.year:
+                return None
+            year_days.append(parsed)
+        if (not year_days or min(year_days).month != 1 or min(year_days).day > 15 or
+                max(year_days).month != 12 or max(year_days).day < 15):
+            return None
+        return target in set(year_days)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
 def last_trading_day_readonly(day=None):
     day = _to_date(day)
     days = cached_trading_days_readonly(day - timedelta(days=30), day)

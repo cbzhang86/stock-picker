@@ -90,14 +90,21 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
             write_receipt(receipts_dir, final)
             return 0, final
 
-        from core.trading_calendar import is_trading_day_readonly
+        from core.trading_calendar import cached_trading_day_hint, is_trading_day_readonly
         trading_day = is_trading_day_readonly(scheduled_date)
+        calendar_reference_only = False
         if trading_day is None:
-            final = {**base, 'phase': 'finished', 'outcome': 'calendar_unknown', 'exit_code': 3,
-                     'reason': 'trading_calendar_unavailable',
-                     'finished_at_beijing': now_fn().isoformat()}
-            write_receipt(receipts_dir, final)
-            return 3, final
+            if cached_trading_day_hint(scheduled_date) is not True:
+                final = {**base, 'phase': 'finished', 'outcome': 'calendar_unknown', 'exit_code': 3,
+                         'reason': 'trading_calendar_unavailable',
+                         'finished_at_beijing': now_fn().isoformat()}
+                write_receipt(receipts_dir, final)
+                return 3, final
+            # A complete but stale cache may schedule a reference attempt.  The
+            # child still sees the fresh-calendar check as unknown, so it must
+            # not persist or publish a formal recommendation.
+            trading_day = True
+            calendar_reference_only = True
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f'v5_production_{scheduled_date:%Y%m%d}_{run_id}.log'
         command = [sys.executable, '-u', str(root / 'scripts' / 'daily_job.py'),
@@ -117,11 +124,15 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
                 payload = _host_payload(proc.stdout)
                 if payload.get('status') not in ('formal', 'reference'):
                     raise ValueError(f"没有可交付的本次简报: {payload.get('status')}")
+                if calendar_reference_only and payload.get('status') != 'reference':
+                    raise ValueError('过期交易日历只能生成参考简报')
                 outcome = ('pre_schedule_briefing_ready'
                            if now.time() < time(14, 50) else 'briefing_ready')
                 final = {**base, 'phase': 'finished', 'outcome': outcome, 'exit_code': 0,
                          'host_status': payload['status'], 'briefing_path': payload.get('briefing_path'),
-                         'briefing_sha256': payload.get('briefing_sha256'), 'reason': None,
+                         'briefing_sha256': payload.get('briefing_sha256'),
+                         'reason': ('stale_calendar_reference_only'
+                                    if calendar_reference_only else None),
                          'log_path': str(log_path.resolve()),
                          'finished_at_beijing': now_fn().isoformat()}
                 verify_briefing(final)
