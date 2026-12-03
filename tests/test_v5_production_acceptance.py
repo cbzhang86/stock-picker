@@ -71,6 +71,22 @@ class ProductionAcceptanceTests(unittest.TestCase):
             'oos_start': oos_start, 'oos_end': oos_end,
             'oos_trading_days': 60, 'candidate_daily_net_expectancy': 0.001,
             'comparison': {'ci_low': 0.0001}}), encoding='utf-8')
+        comparison_hash = hashlib.sha256(comparison.read_bytes()).hexdigest()
+        reviews = {}
+        for prefix, kind, decision in (
+                ('annual_review', 'annual', ('passed', True)),
+                ('regime_review', 'regime', ('passed', True)),
+                ('multiple_testing_review', 'multiple_testing', ('passed', True)),
+                ('manual_approval', 'manual_approval', ('approved', True))):
+            review = self.root / f'{prefix}.json'
+            review.write_text(json.dumps({'version': 1, 'kind': kind,
+                'candidate_run_id': 'candidate', 'model_id': 'tail-candidate',
+                'feature_spec_hash': feature_hash, 'ledger_snapshot_sha256': ledger_hash,
+                'comparison_report_sha256': comparison_hash, decision[0]: decision[1],
+                'reviewer': 'fixture-reviewer',
+                'reviewed_at_beijing': '2026-04-01T09:00:00'}), encoding='utf-8')
+            reviews[f'{prefix}_path'] = review.name
+            reviews[f'{prefix}_sha256'] = hashlib.sha256(review.read_bytes()).hexdigest()
         path = self.root / 'model.json'
         path.write_text(json.dumps({'version': 2, 'model_id': 'tail-candidate',
             'candidate_run_id': 'candidate', 'baseline_run_id': 'baseline',
@@ -78,7 +94,8 @@ class ProductionAcceptanceTests(unittest.TestCase):
             'ledger_snapshot_path': ledger.name,
             'ledger_snapshot_sha256': ledger_hash,
             'comparison_report_path': comparison.name,
-            'comparison_report_sha256': hashlib.sha256(comparison.read_bytes()).hexdigest(),
+            'comparison_report_sha256': comparison_hash,
+            **reviews,
             'ledger_comparison_passed': True,
             'execution_verified': True, 'point_in_time_verified': True,
             'annual_review_passed': True, 'regime_review_passed': True,
@@ -114,6 +131,33 @@ class ProductionAcceptanceTests(unittest.TestCase):
     def test_model_evidence_is_bound_to_frozen_artifacts(self):
         self._day()
         evidence_path = self._evidence()
+        evidence_raw = evidence_path.read_bytes()
+        annual = self.root / 'annual_review.json'
+        annual_raw = annual.read_bytes()
+        annual.write_text('{}', encoding='utf-8')
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=evidence_path, model_gate_reasons=[])
+        self.assertFalse(report['model_ready'])
+        self.assertTrue(any('分年度复核记录摘要不匹配' in reason
+                            for reason in report['model_evidence_reasons']))
+        annual.write_bytes(annual_raw)
+        annual_record = json.loads(annual_raw)
+        annual_record['reviewed_at_beijing'] = '2025-12-31T09:00:00'
+        annual.write_text(json.dumps(annual_record), encoding='utf-8')
+        evidence = json.loads(evidence_raw)
+        evidence['annual_review_sha256'] = hashlib.sha256(annual.read_bytes()).hexdigest()
+        evidence_path.write_text(json.dumps(evidence), encoding='utf-8')
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=evidence_path, model_gate_reasons=[])
+        self.assertFalse(report['model_ready'])
+        self.assertTrue(any('分年度复核记录未通过' in reason
+                            for reason in report['model_evidence_reasons']))
+        annual.write_bytes(annual_raw)
+        evidence_path.write_bytes(evidence_raw)
         comparison = self.root / 'comparison.json'
         comparison.write_text('{}', encoding='utf-8')
         report = audit_production_acceptance(

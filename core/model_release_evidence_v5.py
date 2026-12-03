@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from core.execution_costs_v5 import accumulator_from_schedule
@@ -129,6 +129,36 @@ def _ledger(path, evidence, reasons):
     return metadata
 
 
+def _review_artifact(evidence_path, evidence, prefix, kind, reasons, label, *, approval=False):
+    path = _artifact(evidence_path, evidence, prefix, reasons, label)
+    if path is None:
+        return
+    try:
+        record = json.loads(path.read_text(encoding='utf-8'))
+        reviewed_at = datetime.fromisoformat(record['reviewed_at_beijing'])
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        reasons.append(f'{label}内容不可读')
+        return
+    expected = {
+        'candidate_run_id': evidence.get('candidate_run_id'),
+        'model_id': evidence.get('model_id'),
+        'feature_spec_hash': evidence.get('feature_spec_hash'),
+        'ledger_snapshot_sha256': evidence.get('ledger_snapshot_sha256'),
+        'comparison_report_sha256': evidence.get('comparison_report_sha256'),
+    }
+    decision_key = 'approved' if approval else 'passed'
+    try:
+        review_after_oos = reviewed_at.date() >= date.fromisoformat(evidence['oos_end'])
+    except (KeyError, TypeError, ValueError):
+        review_after_oos = False
+    if (not isinstance(record, dict) or record.get('version') != 1 or
+            record.get('kind') != kind or record.get(decision_key) is not True or
+            any(record.get(key) != value for key, value in expected.items()) or
+            not isinstance(record.get('reviewer'), str) or not record['reviewer'].strip() or
+            reviewed_at.tzinfo is not None or not review_after_oos):
+        reasons.append(f'{label}未通过、身份缺失或未绑定当前研究产物')
+
+
 def audit_model_release_evidence(path, *, minimum_oos_days):
     """Return ``(ready, reasons, record)``; no artifact is modified."""
     reasons = []
@@ -166,16 +196,27 @@ def audit_model_release_evidence(path, *, minimum_oos_days):
     report = _comparison(comparison_path, evidence, reasons)
     _ledger(ledger_path, evidence, reasons)
 
-    for key, label in (
+    review_fields = (
             ('ledger_comparison_passed', '统一账本候选/基准比较未通过'),
             ('execution_verified', '成交与成本证据未核验'),
             ('point_in_time_verified', 'Point-in-Time 与样本隔离未核验'),
             ('annual_review_passed', '分年度复核未通过'),
             ('regime_review_passed', '分市场状态复核未通过'),
             ('multiple_testing_reviewed', '多重检验未审阅'),
-            ('manual_release_approved', '尚未人工批准模型放行')):
+            ('manual_release_approved', '尚未人工批准模型放行'))
+    for key, label in review_fields:
         if evidence.get(key) is not True:
             reasons.append(label)
+    for flag, prefix, kind, label, approval in (
+            ('annual_review_passed', 'annual_review', 'annual', '分年度复核记录', False),
+            ('regime_review_passed', 'regime_review', 'regime', '分市场状态复核记录', False),
+            ('multiple_testing_reviewed', 'multiple_testing_review', 'multiple_testing',
+             '多重检验复核记录', False),
+            ('manual_release_approved', 'manual_approval', 'manual_approval',
+             '人工放行批准记录', True)):
+        if evidence.get(flag) is True:
+            _review_artifact(evidence_path, evidence, prefix, kind, reasons, label,
+                             approval=approval)
     days = evidence.get('oos_trading_days')
     if isinstance(days, bool) or not isinstance(days, int) or days < minimum_oos_days:
         reasons.append(f'独立样本外交易日不足 {minimum_oos_days}')
