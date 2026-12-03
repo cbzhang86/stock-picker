@@ -58,9 +58,21 @@ def feature_spec_hash():
     return feature_spec_digest(FEATURE_SPEC)
 
 
-def _score_frame(frame, signal_time):
-    required = {'code', 'name', 'price', 'high', 'low', 'pct_chg', 'amount',
+def score_frame_from_spec(frame, signal_time, spec):
+    """Recompute a stored versioned specification from one genuine quote frame."""
+    if not isinstance(spec, dict) or spec.get('version') not in (1, 2):
+        raise ValueError('影子评分规范版本无效')
+    directions_by_model = spec.get('models')
+    if (not isinstance(directions_by_model, dict) or not directions_by_model or
+            any(not isinstance(model, str) or not model or not isinstance(directions, dict) or
+                set(directions) != {'pct_chg', 'close_position'} or
+                any(value not in (-1, 1) for value in directions.values())
+                for model, directions in directions_by_model.items())):
+        raise ValueError('影子评分模型规范无效')
+    required = {'code', 'price', 'high', 'low', 'pct_chg', 'amount',
                 'quote_received_at', 'ask1_price', 'bid1_price'}
+    if spec['version'] >= 2:
+        required.add('name')
     if frame is None or frame.empty or not required <= set(frame.columns):
         raise ValueError('影子评分缺少盘中字段')
     signal_time = pd.Timestamp(signal_time)
@@ -84,18 +96,19 @@ def _score_frame(frame, signal_time):
     panel['pct_chg'] = pd.to_numeric(panel['pct_chg'], errors='coerce')
     panel['signal_time'] = signal_time
     panel['feature_available_at'] = available
-    names = panel['name'].fillna('').astype(str).str.upper()
-    board_limit = panel['code'].map(RiskFilter.get_board_limit)
-    pct_chg = panel['pct_chg']
-    risk_warning = names.str.contains('ST', regex=False) | names.str.contains('退', regex=False)
-    price_limit = (pct_chg >= board_limit * 0.98) | (pct_chg <= board_limit * -0.95)
-    tradable_reference = ((price > 0) & (amount > 0) & (ask > 0) & (bid > 0) &
-                          ~risk_warning & ~price_limit)
+    tradable_reference = (price > 0) & (amount > 0) & (ask > 0) & (bid > 0)
+    if spec['version'] >= 2:
+        names = panel['name'].fillna('').astype(str).str.upper()
+        board_limit = panel['code'].map(RiskFilter.get_board_limit)
+        pct_chg = panel['pct_chg']
+        risk_warning = names.str.contains('ST', regex=False) | names.str.contains('退', regex=False)
+        price_limit = (pct_chg >= board_limit * 0.98) | (pct_chg <= board_limit * -0.95)
+        tradable_reference &= ~risk_warning & ~price_limit
     panel = panel.loc[tradable_reference].copy()
     if panel.empty:
         raise ValueError('影子评分没有具备双边报价的证券')
     rows = []
-    for model_id, directions in MODEL_SPECS.items():
+    for model_id, directions in directions_by_model.items():
         scores = score_equal_weight(panel, directions)
         valid = scores.dropna().sort_values(ascending=False, kind='mergesort')
         for rank, (index, score) in enumerate(valid.items(), 1):
@@ -107,6 +120,10 @@ def _score_frame(frame, signal_time):
     if not rows:
         raise ValueError('影子评分因子覆盖不足')
     return panel, rows
+
+
+def _score_frame(frame, signal_time):
+    return score_frame_from_spec(frame, signal_time, FEATURE_SPEC)
 
 
 def record_tail_shadow(db_path, frame, signal_time, *, scheduler_run_id,

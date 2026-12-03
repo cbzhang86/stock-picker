@@ -7,8 +7,10 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+import pandas as pd
+
 from core.sqlite_read_snapshot import sqlite_read_snapshot
-from core.tail_shadow_v5 import feature_spec_digest
+from core.tail_shadow_v5 import feature_spec_digest, score_frame_from_spec
 
 
 def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
@@ -19,6 +21,9 @@ def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
             snapshots = conn.execute('''SELECT received_at,decision_eligible,received_codes
                 FROM intraday_snapshots_v5 WHERE scheduler_run_id=?''',
                 (scheduler_run_id,)).fetchall()
+            quote_frame = pd.read_sql_query(
+                'SELECT * FROM intraday_quotes_v5 WHERE received_at=? ORDER BY code',
+                conn, params=(snapshots[0][0],)) if len(snapshots) == 1 else pd.DataFrame()
     except (OSError, ValueError, sqlite3.Error):
         return {'status': 'intraday_database_unavailable'}
     if len(snapshots) != 1:
@@ -80,6 +85,19 @@ def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
                     not row[0].isascii() or not row[0].isdigit() for row in rows) or
                 not times_valid or not scores_valid):
             return {'status': 'score_rows_invalid', 'snapshot_received_at': received_at}
+    try:
+        expected_panel, expected_rows = score_frame_from_spec(quote_frame, received_at, spec)
+    except (TypeError, ValueError, KeyError, ArithmeticError):
+        return {'status': 'score_replay_unavailable', 'snapshot_received_at': received_at}
+    expected_codes = len({row[1] for row in expected_rows})
+    if len(expected_panel) != input_rows or expected_codes != scored_rows or len(expected_rows) != len(scores):
+        return {'status': 'score_replay_mismatch', 'snapshot_received_at': received_at}
+    expected = {(row[0], row[1]): row[2:] for row in expected_rows}
+    for model_id, code, rank, score, signal_time, available_at in scores:
+        replay = expected.get((model_id, code))
+        if (replay is None or replay[0] != rank or float(replay[1]) != float(score) or
+                replay[2] != signal_time or replay[3] != available_at):
+            return {'status': 'score_replay_mismatch', 'snapshot_received_at': received_at}
     return {'status': 'verified', 'snapshot_received_at': received_at,
             'models': sorted(models), 'scored_codes': scored_rows,
             'score_rows': len(scores), 'feature_spec_hash': spec_hash}

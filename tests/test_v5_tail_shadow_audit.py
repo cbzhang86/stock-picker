@@ -49,6 +49,19 @@ class TailShadowAuditTests(unittest.TestCase):
         result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
         self.assertEqual(result['status'], 'verified')
         self.assertEqual(result['score_rows'], 4)
+        with closing(sqlite3.connect(self.shadow)) as conn, conn:
+            conn.execute('UPDATE tail_shadow_scores_v5 SET score=score+0.01 WHERE rank=1')
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'score_replay_mismatch')
+
+    def test_scores_from_a_different_frame_cannot_verify(self):
+        self._snapshot()
+        altered = self.frame.copy()
+        altered.loc[0, 'pct_chg'] = -5
+        record_tail_shadow(self.shadow, altered, self.at,
+                           scheduler_run_id='run-1', snapshot_received_at=self.at)
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'score_replay_mismatch')
 
     def test_modified_feature_spec_cannot_remain_verified(self):
         self._snapshot()
