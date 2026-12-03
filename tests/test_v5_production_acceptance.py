@@ -46,8 +46,38 @@ class ProductionAcceptanceTests(unittest.TestCase):
                        require_row_receipts=True)
 
     def _evidence(self):
+        feature_hash = 'a' * 64
+        oos_start, oos_end = '2026-01-01', '2026-03-31'
+        common = {'data_source': 'fixture', 'data_hash': 'd' * 64,
+                  'execution_model': 'verified-quotes', 'cost_model': 'frozen-rates',
+                  'cost_schedule_v5': {'version': 1, 'commission_rate': '0.0003',
+                      'minimum_commission': '5', 'transfer_rate': '0.00001',
+                      'stamp_rate': '0.0005'}, 'oos_start': oos_start, 'oos_end': oos_end}
+        ledger = self.root / 'ledger.db'
+        with closing(sqlite3.connect(ledger)) as conn, conn:
+            conn.execute('CREATE TABLE ledger_runs_v5(run_id TEXT PRIMARY KEY, metadata TEXT NOT NULL)')
+            conn.executemany('INSERT INTO ledger_runs_v5 VALUES (?,?)', [
+                ('candidate', json.dumps({**common, 'strategy_version': 'tail-candidate',
+                    'feature_spec_hash': feature_hash, 'events_sha256': 'b' * 64})),
+                ('baseline', json.dumps({**common, 'strategy_version': 'frozen-baseline',
+                    'events_sha256': 'c' * 64}))])
+        comparison = self.root / 'comparison.json'
+        comparison.write_text(json.dumps({'version': 1, 'candidate_id': 'candidate',
+            'baseline_id': 'baseline', 'passed': True, 'reasons': [],
+            'execution_verified': True, 'point_in_time_verified': True,
+            'execution_evidence': {'candidate': {'issues': []}, 'baseline': {'issues': []}},
+            'oos_start': oos_start, 'oos_end': oos_end,
+            'oos_trading_days': 60, 'candidate_daily_net_expectancy': 0.001,
+            'comparison': {'ci_low': 0.0001}}), encoding='utf-8')
         path = self.root / 'model.json'
-        path.write_text(json.dumps({'version': 1, 'ledger_comparison_passed': True,
+        path.write_text(json.dumps({'version': 2, 'model_id': 'tail-candidate',
+            'candidate_run_id': 'candidate', 'baseline_run_id': 'baseline',
+            'feature_spec_hash': feature_hash, 'oos_start': oos_start, 'oos_end': oos_end,
+            'ledger_snapshot_path': ledger.name,
+            'ledger_snapshot_sha256': hashlib.sha256(ledger.read_bytes()).hexdigest(),
+            'comparison_report_path': comparison.name,
+            'comparison_report_sha256': hashlib.sha256(comparison.read_bytes()).hexdigest(),
+            'ledger_comparison_passed': True,
             'execution_verified': True, 'point_in_time_verified': True,
             'annual_review_passed': True, 'regime_review_passed': True,
             'multiple_testing_reviewed': True, 'manual_release_approved': True,
@@ -78,6 +108,28 @@ class ProductionAcceptanceTests(unittest.TestCase):
         self.assertFalse(report['shadow_maturity']['costs_applied'])
         self.assertEqual(report['shadow_maturity']['start'], '2026-12-02')
         self.assertEqual(report['shadow_maturity']['end'], '2026-12-02')
+
+    def test_model_evidence_is_bound_to_frozen_artifacts(self):
+        self._day()
+        evidence_path = self._evidence()
+        comparison = self.root / 'comparison.json'
+        comparison.write_text('{}', encoding='utf-8')
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=evidence_path, model_gate_reasons=[])
+        self.assertFalse(report['model_ready'])
+        self.assertTrue(any('比较报告摘要不匹配' in reason
+                            for reason in report['model_evidence_reasons']))
+        evidence = json.loads(evidence_path.read_text(encoding='utf-8'))
+        evidence['comparison_report_sha256'] = hashlib.sha256(comparison.read_bytes()).hexdigest()
+        evidence_path.write_text(json.dumps(evidence), encoding='utf-8')
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=evidence_path, model_gate_reasons=[])
+        self.assertFalse(report['model_ready'])
+        self.assertIn('候选/基准比较报告版本无效', report['model_evidence_reasons'])
 
     def test_duplicate_success_cannot_open_production_gate(self):
         self._day()

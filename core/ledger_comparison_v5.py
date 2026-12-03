@@ -2,6 +2,7 @@
 import json
 import math
 import sqlite3
+import statistics
 from contextlib import closing
 from pathlib import Path
 
@@ -78,7 +79,15 @@ def compare_ledger_runs(db_path, candidate_id, baseline_id, *, is_trading_day,
                                execution_verified=execution_verified, point_in_time_verified=point_in_time_verified,
                                is_trading_day=is_trading_day, min_days=min_days, seed=seed,
                                oos_start=candidate_meta.get('oos_start'), oos_end=candidate_meta.get('oos_end'))
+    result['version'] = 1
     result['candidate_id'], result['baseline_id'] = candidate_id, baseline_id
+    result['oos_start'], result['oos_end'] = (candidate_meta.get('oos_start'),
+                                               candidate_meta.get('oos_end'))
+    result['oos_trading_days'] = len(dates)
+    result['candidate_daily_net_expectancy'] = statistics.fmean(candidate_returns)
+    result['baseline_daily_net_expectancy'] = statistics.fmean(baseline_returns)
+    result['execution_verified'] = execution_verified is True
+    result['point_in_time_verified'] = point_in_time_verified is True
     result['candidate_metrics'], result['baseline_metrics'] = candidate_metrics, baseline_metrics
     evidence = {'candidate': audit_execution_evidence(candidate, candidate_meta, is_trading_day),
                 'baseline': audit_execution_evidence(baseline, baseline_meta, is_trading_day)}

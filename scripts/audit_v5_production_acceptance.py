@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sqlite3
 import sys
 from contextlib import closing
@@ -21,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.scheduler_receipts_v5 import load_receipts
+from core.model_release_evidence_v5 import audit_model_release_evidence
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 
 
@@ -102,34 +102,7 @@ def _snapshot_for_receipt(conn, receipt, *, min_fresh_coverage, max_age_seconds)
 
 
 def _model_evidence(path, *, minimum_oos_days):
-    reasons = []
-    if path is None:
-        return False, ['缺少经审阅的同口径模型证据文件'], None
-    try:
-        evidence = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        return False, [f'模型证据不可读：{exc}'], None
-    if not isinstance(evidence, dict) or evidence.get('version') != 1:
-        reasons.append('模型证据版本无效')
-    for key, label in (
-            ('ledger_comparison_passed', '统一账本候选/基准比较未通过'),
-            ('execution_verified', '成交与成本证据未核验'),
-            ('point_in_time_verified', 'Point-in-Time 与样本隔离未核验'),
-            ('annual_review_passed', '分年度复核未通过'),
-            ('regime_review_passed', '分市场状态复核未通过'),
-            ('multiple_testing_reviewed', '多重检验未审阅'),
-            ('manual_release_approved', '尚未人工批准模型放行')):
-        if evidence.get(key) is not True:
-            reasons.append(label)
-    days = evidence.get('oos_trading_days')
-    if isinstance(days, bool) or not isinstance(days, int) or days < minimum_oos_days:
-        reasons.append(f'独立样本外交易日不足 {minimum_oos_days}')
-    for key, label in (('net_expectancy', '扣费后期望收益非正'),
-                       ('relative_ci_low', '相对冻结基准的置信区间下界非正')):
-        value = evidence.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            reasons.append(label)
-    return not reasons, reasons, evidence
+    return audit_model_release_evidence(path, minimum_oos_days=minimum_oos_days)
 
 
 def _shadow_maturity(intraday_db, shadow_db, start, end, trading_day_fn):

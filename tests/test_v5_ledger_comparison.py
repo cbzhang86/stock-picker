@@ -32,6 +32,11 @@ class LedgerComparisonTests(unittest.TestCase):
                 report = compare_ledger_runs(path, 'candidate', 'base', is_trading_day=trading,
                                              execution_verified=True, point_in_time_verified=True)
             self.assertGreater(report['comparison']['ci_low'], 0)
+            self.assertEqual(report['version'], 1)
+            self.assertEqual(report['oos_trading_days'], 60)
+            self.assertGreater(report['candidate_daily_net_expectancy'], 0)
+            self.assertTrue(report['execution_verified'])
+            self.assertTrue(report['point_in_time_verified'])
             self.assertFalse(report['passed'])
             self.assertIn('候选账本：账本缺少委托行情观察记录', report['reasons'])
 
