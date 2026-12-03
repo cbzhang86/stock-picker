@@ -79,6 +79,24 @@ class ProductionAcceptanceTests(unittest.TestCase):
         self.assertEqual(report['shadow_maturity']['start'], '2026-12-02')
         self.assertEqual(report['shadow_maturity']['end'], '2026-12-02')
 
+    def test_duplicate_success_cannot_open_production_gate(self):
+        self._day()
+        write_receipt(self.receipts, {'version': 1,
+            'run_id': '20000000-0000-0000-0000-000000000001',
+            'scheduled_date': '2026-12-02', 'phase': 'finished',
+            'outcome': 'briefing_ready', 'started_at_beijing': '2026-12-02T14:51:00',
+            'finished_at_beijing': '2026-12-02T14:51:05', 'exit_code': 0,
+            'briefing_path': str(self.briefing), 'briefing_sha256': self.digest,
+            'host_status': 'reference'})
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=self._evidence(), model_gate_reasons=[])
+        self.assertEqual(report['scheduler']['duplicate_success_days'], ['2026-12-02'])
+        self.assertFalse(report['reference_service_ready'])
+        self.assertFalse(report['formal_data_ready'])
+        self.assertFalse(report['production_ready'])
+
     def test_ineligible_or_stale_snapshot_blocks_formal_data(self):
         self._day()
         with closing(sqlite3.connect(self.snapshots)) as conn, conn:

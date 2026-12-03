@@ -184,7 +184,8 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
         snapshot_errors.append(str(exc))
         snapshots = [{'date': day.isoformat(), 'status': 'database_unavailable',
                       'fresh_coverage': None} for day in days]
-    formal_data_ready = (len(days) >= minimum_trading_days and not unknown and not receipt_errors
+    formal_data_ready = (scheduler['coverage_passed'] and
+                         len(days) >= minimum_trading_days and not unknown and not receipt_errors
                          and not snapshot_errors and all(row['status'] == 'verified' for row in snapshots))
     shadow_days = []
     shadow_maturity = None
