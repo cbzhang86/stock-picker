@@ -57,6 +57,8 @@ def _comparison(path, evidence, reasons):
     if (report.get('candidate_id') != candidate or report.get('baseline_id') != baseline or
             report.get('passed') is not True or report.get('reasons') != []):
         reasons.append('候选/基准比较报告未通过或运行标识不一致')
+    if report.get('ledger_snapshot_sha256') != evidence.get('ledger_snapshot_sha256'):
+        reasons.append('比较报告未绑定当前冻结研究账本')
     if report.get('execution_verified') is not True:
         reasons.append('比较报告未声明成交与成本证据已核验')
     if report.get('point_in_time_verified') is not True:

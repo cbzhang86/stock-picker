@@ -61,9 +61,11 @@ class ProductionAcceptanceTests(unittest.TestCase):
                     'feature_spec_hash': feature_hash, 'events_sha256': 'b' * 64})),
                 ('baseline', json.dumps({**common, 'strategy_version': 'frozen-baseline',
                     'events_sha256': 'c' * 64}))])
+        ledger_hash = hashlib.sha256(ledger.read_bytes()).hexdigest()
         comparison = self.root / 'comparison.json'
         comparison.write_text(json.dumps({'version': 1, 'candidate_id': 'candidate',
             'baseline_id': 'baseline', 'passed': True, 'reasons': [],
+            'ledger_snapshot_sha256': ledger_hash,
             'execution_verified': True, 'point_in_time_verified': True,
             'execution_evidence': {'candidate': {'issues': []}, 'baseline': {'issues': []}},
             'oos_start': oos_start, 'oos_end': oos_end,
@@ -74,7 +76,7 @@ class ProductionAcceptanceTests(unittest.TestCase):
             'candidate_run_id': 'candidate', 'baseline_run_id': 'baseline',
             'feature_spec_hash': feature_hash, 'oos_start': oos_start, 'oos_end': oos_end,
             'ledger_snapshot_path': ledger.name,
-            'ledger_snapshot_sha256': hashlib.sha256(ledger.read_bytes()).hexdigest(),
+            'ledger_snapshot_sha256': ledger_hash,
             'comparison_report_path': comparison.name,
             'comparison_report_sha256': hashlib.sha256(comparison.read_bytes()).hexdigest(),
             'ledger_comparison_passed': True,
