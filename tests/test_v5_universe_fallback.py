@@ -53,7 +53,8 @@ class UniverseFallbackTests(unittest.TestCase):
         engine._all_codes = None
         engine._read_codes_cache = Mock(side_effect=[None, ['600000']])
         engine._update_source_status = Mock()
-        with patch('akshare.stock_info_a_code_name', side_effect=RuntimeError('offline')), \
+        with patch('core.v5_universe_cache.read_universe', return_value=None), \
+             patch('akshare.stock_info_a_code_name', side_effect=RuntimeError('offline')), \
              patch('core.data_engine.time.sleep'):
             self.assertEqual(engine._get_all_codes(), ['600000'])
         self.assertIs(engine._universe_stale, True)

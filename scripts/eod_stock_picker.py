@@ -58,8 +58,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _persist_scheduler_snapshot(strategy, recommendations):
-    """Persist the exact full-market snapshot used by a scheduled V5 run.
+def _persist_scheduler_quote_frame(frame, received, recommendations):
+    """Persist one exact full-market quote frame used by a V5 run.
 
     Manual and test invocations remain side-effect free unless the audited
     production runner supplied its run id.  Failure blocks formal output but
@@ -68,8 +68,6 @@ def _persist_scheduler_snapshot(strategy, recommendations):
     run_id = os.environ.get('V5_SCHEDULER_RUN_ID')
     if not run_id:
         return recommendations
-    frame = getattr(strategy, '_last_quote_snapshot', None)
-    received = getattr(strategy, '_last_quote_completed_at', None)
     scheduled = os.environ.get('V5_SCHEDULED_DATE')
     try:
         if frame is None or frame.empty or received is None:
@@ -131,6 +129,25 @@ def _persist_scheduler_snapshot(strategy, recommendations):
         logger.error('生产同时间行情证据写入失败，正式推荐熔断: %s', exc)
         status = recommendations[0].get('data_source_status') if recommendations else None
         return [{'skip_reason': '生产快照证据熔断：' + str(exc), 'data_source_status': status}]
+
+
+def _persist_scheduler_snapshot(strategy, recommendations):
+    """Persist the exact strategy snapshot used by a scheduled V5 run."""
+    return _persist_scheduler_quote_frame(
+        getattr(strategy, '_last_quote_snapshot', None),
+        getattr(strategy, '_last_quote_completed_at', None),
+        recommendations,
+    )
+
+
+def _collect_reference_quotes():
+    """Fetch a lightweight reference snapshot and retain it as ineligible evidence."""
+    quotes = DataEngine(initialize_legacy=False).get_all_quotes()
+    from core.trading_calendar import beijing_now
+    received = beijing_now().replace(tzinfo=None)
+    _persist_scheduler_quote_frame(
+        quotes, received, [{'skip_reason': '本次启动时间在正式尾盘窗口之外。'}])
+    return quotes
 
 
 def load_config(path: str = "config.yml") -> dict:
@@ -645,7 +662,7 @@ def main():
             reason = '本次启动时间在正式尾盘窗口之外。'
             quotes = None
             try:
-                quotes = DataEngine(initialize_legacy=False).get_all_quotes()
+                quotes = _collect_reference_quotes()
             except Exception as exc:
                 logger.warning('参考简报获取行情失败：%s', exc)
             reference_text = short_reference_briefing(beijing_now(), reason, quotes=quotes)

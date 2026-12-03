@@ -12,7 +12,7 @@ from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
 from scripts.run_v5_scheduler_daemon import scheduler_decision, write_acceptance_snapshot
-from scripts.eod_stock_picker import _persist_scheduler_snapshot
+from scripts.eod_stock_picker import _collect_reference_quotes, _persist_scheduler_snapshot
 
 
 class ProductionRunnerTests(unittest.TestCase):
@@ -218,6 +218,34 @@ class ProductionRunnerTests(unittest.TestCase):
         from contextlib import closing
         with closing(sqlite3.connect(path)) as conn:
             self.assertEqual(conn.execute('select decision_eligible from intraday_snapshots_v5').fetchone()[0], 0)
+
+    def test_pre_schedule_reference_collection_preserves_ineligible_snapshot(self):
+        import pandas as pd
+        frame = pd.DataFrame([{'code': '000001', 'quote_time': '20261203091500',
+                               'quote_received_at': '2026-12-03T09:15:01', 'price': 10,
+                               'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
+                               'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2}])
+        frame.attrs.update(expected_codes=1, universe_snapshot_id='u-pre',
+                           universe_observed_at='2026-12-03T09:14:00', universe_source='test',
+                           universe_codes=('000001',))
+        engine = MagicMock()
+        engine.get_all_quotes.return_value = frame
+        path = self.root / 'pre-schedule.db'
+        with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-pre',
+                                       'V5_SCHEDULED_DATE': '2026-12-03',
+                                       'V5_INTRADAY_DB': str(path)}, clear=False), \
+             patch('scripts.eod_stock_picker.DataEngine', return_value=engine), \
+             patch('core.trading_calendar.beijing_now',
+                   return_value=datetime(2026, 12, 3, 9, 15, 2)):
+            result = _collect_reference_quotes()
+        self.assertIs(result, frame)
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute(
+                'select scheduler_run_id,decision_eligible from intraday_snapshots_v5').fetchone(),
+                ('run-pre', 0))
+            self.assertEqual(conn.execute('select count(*) from intraday_quotes_v5').fetchone()[0], 1)
 
     def test_missing_universe_provenance_preserves_ineligible_quote_evidence(self):
         import pandas as pd
