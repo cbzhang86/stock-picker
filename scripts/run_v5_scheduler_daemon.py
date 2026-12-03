@@ -2,8 +2,9 @@
 
 Use this only when Windows Task Scheduler registration is unavailable.  It is
 started from the current user's login Run key, holds a single-instance lock,
-and invokes the production runner at or after 14:50 Beijing time.  It never
-places orders or sends messages.
+prewarms the current stock universe before the tail session, and invokes the
+production runner at or after 14:50 Beijing time.  It never places orders or
+sends messages.
 """
 from __future__ import annotations
 
@@ -27,8 +28,12 @@ RECEIPTS = ROOT / 'data' / 'run_state' / 'v5_scheduler'
 LOGS = ROOT / 'data' / 'logs'
 HEARTBEAT = ROOT / 'data' / 'run_state' / 'v5_scheduler_daemon.json'
 ACCEPTANCE = ROOT / 'data' / 'run_state' / 'v5_acceptance_latest.json'
+PREWARM_STATE = ROOT / 'data' / 'run_state' / 'v5_universe_prewarm.json'
 MAX_ATTEMPTS_PER_DAY = 3
 RETRY_SECONDS = 120
+PREWARM_START = time(14, 25)
+PREWARM_END = time(14, 45)
+MAX_PREWARM_ATTEMPTS = 2
 
 
 def _now():
@@ -52,6 +57,66 @@ def _atomic_json(path, value):
             temporary.unlink()
         except FileNotFoundError:
             pass
+
+
+def _load_prewarm_state(path, day):
+    path = Path(path)
+    if not path.is_file():
+        return {'date': day.isoformat(), 'attempts': 0, 'success': False,
+                'finished_at_beijing': None}
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'预热状态不可读: {exc}') from exc
+    if not isinstance(value, dict):
+        raise ValueError('预热状态格式无效')
+    if value.get('date') != day.isoformat():
+        return {'date': day.isoformat(), 'attempts': 0, 'success': False,
+                'finished_at_beijing': None}
+    attempts = value.get('attempts')
+    if (isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0 or
+            not isinstance(value.get('success'), bool)):
+        raise ValueError('预热状态字段无效')
+    return value
+
+
+def _fresh_universe(root, now):
+    from core.v5_universe_cache import read_universe
+    return read_universe(Path(root) / 'data' / 'cache' / 'universe_v5.db', as_of=now)
+
+
+def prewarm_decision(now, *, root=ROOT, state_path=PREWARM_STATE,
+                     trading_day_fn=None, universe_fn=_fresh_universe):
+    """Return one bounded prewarm action before 14:50 without changing state."""
+    if not PREWARM_START <= now.time() < PREWARM_END:
+        return None, None
+    if trading_day_fn is None:
+        from core.trading_calendar import is_trading_day_readonly
+        trading_day_fn = is_trading_day_readonly
+    state = trading_day_fn(now.date())
+    if state is not True:
+        return 'prewarm_not_trading_day' if state is False else 'prewarm_calendar_unknown', None
+    try:
+        fresh = universe_fn(root, now)
+        if fresh:
+            return 'prewarm_complete', fresh['snapshot_id']
+        saved = _load_prewarm_state(state_path, now.date())
+    except Exception as exc:
+        return 'prewarm_state_error', str(exc)
+    if saved.get('success'):
+        return 'prewarm_state_error', '预热状态声称成功但股票池快照不可用'
+    attempts = saved['attempts']
+    if attempts >= MAX_PREWARM_ATTEMPTS:
+        return 'prewarm_attempts_exhausted', attempts
+    finished = saved.get('finished_at_beijing')
+    if finished:
+        try:
+            elapsed = (now - datetime.fromisoformat(finished)).total_seconds()
+        except (TypeError, ValueError):
+            return 'prewarm_state_error', '预热完成时间无效'
+        if elapsed < RETRY_SECONDS:
+            return 'prewarm_retry_wait', max(0, int(RETRY_SECONDS - elapsed))
+    return 'prewarm_run', attempts + 1
 
 
 def scheduler_decision(now, receipts_dir=RECEIPTS):
@@ -82,8 +147,34 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
 
 
 def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
-                run_fn=run_production):
-    now = now or _now()
+                run_fn=run_production, prewarm_state=PREWARM_STATE,
+                prewarm_fn=None, universe_fn=_fresh_universe, trading_day_fn=None,
+                now_fn=_now):
+    now = now or now_fn()
+    prewarm_action, prewarm_detail = prewarm_decision(
+        now, root=root, state_path=prewarm_state, trading_day_fn=trading_day_fn,
+        universe_fn=universe_fn)
+    if prewarm_action == 'prewarm_run':
+        if prewarm_fn is None:
+            from scripts.v5_shadow_job import run_job
+            prewarm_fn = lambda: run_job('universe', root=root, timeout_seconds=180)
+        code = prewarm_fn()
+        checked = now_fn()
+        try:
+            fresh = universe_fn(root, checked)
+        except Exception as exc:
+            fresh, reason = None, str(exc)
+        else:
+            reason = None if fresh else '预热结束后没有可用的当日股票池快照'
+        saved = {'version': 1, 'date': now.date().isoformat(),
+                 'attempts': prewarm_detail, 'success': bool(code == 0 and fresh),
+                 'finished_at_beijing': checked.isoformat(), 'exit_code': code,
+                 'snapshot_id': fresh['snapshot_id'] if fresh else None,
+                 'reason': reason if code == 0 else f'prewarm_exit_{code}'}
+        _atomic_json(prewarm_state, saved)
+        return 'prewarm', saved
+    if prewarm_action is not None:
+        return prewarm_action, prewarm_detail
     action, detail = scheduler_decision(now, receipts_dir)
     if action == 'run':
         code, receipt = run_fn(root=root, receipts_dir=receipts_dir, logs_dir=logs_dir,

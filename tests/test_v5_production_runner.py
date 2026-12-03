@@ -11,7 +11,8 @@ from core.scheduler_receipts_v5 import load_receipts, successful_receipt, write_
 from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
-from scripts.run_v5_scheduler_daemon import scheduler_decision, write_acceptance_snapshot
+from scripts.run_v5_scheduler_daemon import (daemon_tick, prewarm_decision,
+                                             scheduler_decision, write_acceptance_snapshot)
 from scripts.eod_stock_picker import _collect_reference_quotes, _persist_scheduler_snapshot
 
 
@@ -158,6 +159,40 @@ class ProductionRunnerTests(unittest.TestCase):
                 'finished_at_beijing': f'2026-12-02T14:{minute:02d}:30', 'exit_code': 1})
         action, attempts = scheduler_decision(datetime(2026, 12, 2, 15, 0), self.receipts)
         self.assertEqual((action, attempts), ('attempts_exhausted', 3))
+
+    def test_daemon_prewarms_once_before_tail_window_without_consuming_run(self):
+        state = self.root / 'prewarm.json'
+        observed = {'snapshot_id': 'fresh-universe'}
+        universes = iter([None, observed])
+        prewarm = MagicMock(return_value=0)
+        action, detail = daemon_tick(
+            datetime(2026, 12, 2, 14, 25), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs, prewarm_state=state,
+            prewarm_fn=prewarm, universe_fn=lambda *_: next(universes),
+            trading_day_fn=lambda _: True,
+            now_fn=lambda: datetime(2026, 12, 2, 14, 25, 5))
+        self.assertEqual(action, 'prewarm')
+        self.assertTrue(detail['success'])
+        self.assertEqual(detail['snapshot_id'], 'fresh-universe')
+        prewarm.assert_called_once()
+        self.assertIsNone(successful_receipt(self.receipts, date(2026, 12, 2)))
+        self.assertEqual(scheduler_decision(datetime(2026, 12, 2, 14, 50), self.receipts),
+                         ('run', 1))
+
+    def test_failed_prewarm_has_bounded_retry(self):
+        state = self.root / 'prewarm.json'
+        first = daemon_tick(
+            datetime(2026, 12, 2, 14, 25), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs, prewarm_state=state,
+            prewarm_fn=lambda: 17, universe_fn=lambda *_: None,
+            trading_day_fn=lambda _: True,
+            now_fn=lambda: datetime(2026, 12, 2, 14, 25, 5))
+        self.assertEqual((first[0], first[1]['attempts'], first[1]['success']),
+                         ('prewarm', 1, False))
+        self.assertEqual(prewarm_decision(
+            datetime(2026, 12, 2, 14, 25, 30), root=self.root, state_path=state,
+            universe_fn=lambda *_: None, trading_day_fn=lambda _: True)[0],
+            'prewarm_retry_wait')
 
     def test_daemon_writes_post_run_acceptance_snapshot(self):
         path = self.root / 'acceptance.json'
