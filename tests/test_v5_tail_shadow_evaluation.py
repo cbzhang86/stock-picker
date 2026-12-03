@@ -1,5 +1,7 @@
 import tempfile
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
@@ -77,6 +79,24 @@ class TailShadowEvaluationTests(unittest.TestCase):
         summary = summarize_shadow_models(joined, top_n=1)
         self.assertEqual(set(summary['mature_cohorts']), {0})
         self.assertTrue(summary['mean_gross_quote_return'].isna().all())
+
+    def test_modified_feature_spec_cannot_enter_evaluation(self):
+        entry, received = self._store('2026-12-04', [10.2, 9.8], 'run-entry')
+        record_tail_shadow(self.shadow, entry, received,
+                           scheduler_run_id='run-entry', snapshot_received_at=received)
+        with closing(sqlite3.connect(self.shadow)) as conn, conn:
+            original = conn.execute(
+                'SELECT feature_spec_hash FROM tail_shadow_runs_v5').fetchone()[0]
+            conn.execute("UPDATE tail_shadow_runs_v5 SET feature_spec_hash='broken'")
+        panel = build_t1_quote_panel(self.quotes, '2026-12-04', '2026-12-04',
+                                     is_trading_day=self.calendar)
+        with self.assertRaisesRegex(ValueError, '规范摘要'):
+            join_shadow_scores(self.shadow, panel)
+        with closing(sqlite3.connect(self.shadow)) as conn, conn:
+            conn.execute('UPDATE tail_shadow_runs_v5 SET feature_spec_hash=?', (original,))
+            conn.execute("UPDATE tail_shadow_scores_v5 SET score='bad' WHERE rank=1")
+        with self.assertRaisesRegex(ValueError, '评分行'):
+            join_shadow_scores(self.shadow, panel)
 
 
 if __name__ == '__main__':

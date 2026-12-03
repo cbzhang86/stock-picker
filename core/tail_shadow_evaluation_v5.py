@@ -1,9 +1,12 @@
 """Join frozen tail shadow predictions to later quote-side T+1 labels."""
 from __future__ import annotations
 
+import json
+import math
 import pandas as pd
 
 from core.sqlite_read_snapshot import sqlite_read_snapshot
+from core.tail_shadow_v5 import feature_spec_digest
 
 
 def join_shadow_scores(shadow_db, quote_panel):
@@ -24,6 +27,27 @@ def join_shadow_scores(shadow_db, quote_panel):
     if runs['scheduler_run_id'].duplicated().any() or scores.duplicated(
             ['scheduler_run_id', 'model_id', 'code']).any():
         raise ValueError('影子运行或评分主键重复')
+    numeric_rank = pd.to_numeric(scores['rank'], errors='coerce')
+    numeric_score = pd.to_numeric(scores['score'], errors='coerce')
+    codes = scores['code'].astype(str)
+    if (numeric_rank.isna().any() or (numeric_rank <= 0).any() or
+            (numeric_rank % 1 != 0).any() or numeric_score.isna().any() or
+            not numeric_score.map(math.isfinite).all() or
+            codes.str.fullmatch(r'[0-9]{6}').ne(True).any()):
+        raise ValueError('影子评分行无效')
+    score_models = scores.groupby('scheduler_run_id')['model_id'].agg(
+        lambda values: set(values))
+    for run in runs.itertuples(index=False):
+        try:
+            spec = json.loads(run.feature_spec_json)
+            declared = spec['models']
+            valid = (feature_spec_digest(spec) == run.feature_spec_hash and
+                     isinstance(declared, dict) and bool(declared) and
+                     set(declared) == score_models.get(run.scheduler_run_id, set()))
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            valid = False
+        if not valid:
+            raise ValueError('影子评分规范摘要或模型集合无效')
     frozen = scores.merge(runs, on='scheduler_run_id', how='left', validate='many_to_one')
     for column in ('snapshot_received_at', 'signal_time', 'feature_available_at'):
         frozen[column] = pd.to_datetime(frozen[column], errors='coerce')

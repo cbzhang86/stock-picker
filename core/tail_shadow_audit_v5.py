@@ -1,10 +1,14 @@
 """Read-only integrity audit for one scheduled tail shadow cohort."""
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from core.sqlite_read_snapshot import sqlite_read_snapshot
+from core.tail_shadow_v5 import feature_spec_digest
 
 
 def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
@@ -45,15 +49,36 @@ def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
             not isinstance(model_count, int) or not 0 < scored_rows <= input_rows <= received_codes or
             model_count <= 0):
         return {'status': 'shadow_run_invalid', 'snapshot_received_at': received_at}
+    try:
+        spec = json.loads(spec_json)
+        declared_models = spec['models']
+        digest_matches = feature_spec_digest(spec) == spec_hash
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        declared_models, digest_matches = None, False
+    if not digest_matches or not isinstance(declared_models, dict) or not declared_models:
+        return {'status': 'feature_spec_invalid', 'snapshot_received_at': received_at}
     models = {}
     for model_id, code, rank, score, signal_time, available_at in scores:
         models.setdefault(model_id, []).append((code, rank, score, signal_time, available_at))
     if len(models) != model_count:
         return {'status': 'model_count_mismatch', 'snapshot_received_at': received_at}
+    if set(models) != set(declared_models):
+        return {'status': 'feature_spec_invalid', 'snapshot_received_at': received_at}
     for rows in models.values():
+        try:
+            times_valid = all(
+                row[3] == received_at and
+                datetime.fromisoformat(row[4]) <= datetime.fromisoformat(row[3])
+                for row in rows)
+            scores_valid = all(type(row[2]) in (int, float) and math.isfinite(row[2])
+                               for row in rows)
+        except (TypeError, ValueError):
+            times_valid = scores_valid = False
         if (len(rows) != scored_rows or [row[1] for row in rows] != list(range(1, scored_rows + 1)) or
                 len({row[0] for row in rows}) != scored_rows or
-                any(row[3] != received_at or row[4] > row[3] for row in rows)):
+                any(not isinstance(row[0], str) or len(row[0]) != 6 or
+                    not row[0].isascii() or not row[0].isdigit() for row in rows) or
+                not times_valid or not scores_valid):
             return {'status': 'score_rows_invalid', 'snapshot_received_at': received_at}
     return {'status': 'verified', 'snapshot_received_at': received_at,
             'models': sorted(models), 'scored_codes': scored_rows,

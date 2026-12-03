@@ -1,5 +1,7 @@
 import tempfile
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +49,22 @@ class TailShadowAuditTests(unittest.TestCase):
         result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
         self.assertEqual(result['status'], 'verified')
         self.assertEqual(result['score_rows'], 4)
+
+    def test_modified_feature_spec_cannot_remain_verified(self):
+        self._snapshot()
+        record_tail_shadow(self.shadow, self.frame, self.at,
+                           scheduler_run_id='run-1', snapshot_received_at=self.at)
+        with closing(sqlite3.connect(self.shadow)) as conn, conn:
+            original = conn.execute(
+                'SELECT feature_spec_json FROM tail_shadow_runs_v5').fetchone()[0]
+            conn.execute("UPDATE tail_shadow_runs_v5 SET feature_spec_json='{}'")
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'feature_spec_invalid')
+        with closing(sqlite3.connect(self.shadow)) as conn, conn:
+            conn.execute('UPDATE tail_shadow_runs_v5 SET feature_spec_json=?', (original,))
+            conn.execute("UPDATE tail_shadow_scores_v5 SET score='nan' WHERE rank=1")
+        result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
+        self.assertEqual(result['status'], 'score_rows_invalid')
 
     def test_ineligible_snapshot_does_not_require_shadow(self):
         self._snapshot(eligible=False)

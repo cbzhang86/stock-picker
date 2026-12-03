@@ -46,10 +46,16 @@ FEATURE_SPEC = {
 }
 
 
-def feature_spec_hash():
-    raw = json.dumps(FEATURE_SPEC, ensure_ascii=False, sort_keys=True,
+def feature_spec_digest(spec):
+    if not isinstance(spec, dict):
+        raise ValueError('影子评分规范无效')
+    raw = json.dumps(spec, ensure_ascii=False, sort_keys=True,
                      separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()
+
+
+def feature_spec_hash():
+    return feature_spec_digest(FEATURE_SPEC)
 
 
 def _score_frame(frame, signal_time):
