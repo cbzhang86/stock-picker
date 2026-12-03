@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -101,3 +101,26 @@ def audit_tail_shadow_collection(intraday_db, shadow_db, scheduler_run_id):
     return {'status': 'verified', 'snapshot_received_at': received_at,
             'models': sorted(models), 'scored_codes': scored_rows,
             'score_rows': len(scores), 'feature_spec_hash': spec_hash}
+
+
+def audit_tail_shadow_history(intraday_db, shadow_db, start, end):
+    """Audit every eligible snapshot and every stored shadow run in an interval."""
+    if not isinstance(start, date) or not isinstance(end, date) or start > end:
+        raise ValueError('影子审计区间无效')
+    bounds = (start.isoformat(), end.isoformat())
+    try:
+        with sqlite_read_snapshot(intraday_db) as conn:
+            eligible = conn.execute('''SELECT scheduler_run_id FROM intraday_snapshots_v5
+                WHERE decision_eligible=1 AND substr(received_at,1,10) BETWEEN ? AND ?''',
+                bounds).fetchall()
+        with sqlite_read_snapshot(shadow_db) as conn:
+            stored = conn.execute('''SELECT scheduler_run_id FROM tail_shadow_runs_v5
+                WHERE substr(snapshot_received_at,1,10) BETWEEN ? AND ?''', bounds).fetchall()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError(f'影子历史数据库不可用: {exc}') from exc
+    run_ids = {row[0] for row in eligible} | {row[0] for row in stored}
+    if any(not isinstance(run_id, str) or not run_id.strip() for run_id in run_ids):
+        raise ValueError('影子历史存在无效调度运行标识')
+    return [{'scheduler_run_id': run_id,
+             **audit_tail_shadow_collection(intraday_db, shadow_db, run_id)}
+            for run_id in sorted(run_ids)]

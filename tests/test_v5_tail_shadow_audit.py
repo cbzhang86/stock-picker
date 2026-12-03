@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from core.tail_shadow_audit_v5 import audit_tail_shadow_collection
+from core.tail_shadow_audit_v5 import audit_tail_shadow_collection, audit_tail_shadow_history
 from core.tail_shadow_v5 import record_tail_shadow
 from scripts.collect_intraday_quotes import store_snapshot
 
@@ -88,6 +88,21 @@ class TailShadowAuditTests(unittest.TestCase):
         self._snapshot()
         result = audit_tail_shadow_collection(self.intraday, self.shadow, 'run-1')
         self.assertEqual(result['status'], 'shadow_database_unavailable')
+        with self.assertRaisesRegex(ValueError, '影子历史数据库不可用'):
+            audit_tail_shadow_history(self.intraday, self.shadow,
+                                      self.at.date(), self.at.date())
+
+    def test_history_rejects_an_eligible_snapshot_without_scores(self):
+        self._snapshot()
+        # Create the independent shadow schema but deliberately omit this run.
+        empty = self.frame.copy()
+        record_tail_shadow(self.shadow, empty, self.at,
+                           scheduler_run_id='another-run', snapshot_received_at=self.at)
+        rows = audit_tail_shadow_history(self.intraday, self.shadow,
+                                         self.at.date(), self.at.date())
+        status = {row['scheduler_run_id']: row['status'] for row in rows}
+        self.assertEqual(status['run-1'], 'shadow_run_missing')
+        self.assertEqual(status['another-run'], 'snapshot_missing')
 
 
 if __name__ == '__main__':

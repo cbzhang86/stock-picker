@@ -109,7 +109,13 @@ def _shadow_maturity(intraday_db, shadow_db, start, end, trading_day_fn):
     """Report frozen score maturity without treating quote proxies as release evidence."""
     try:
         from core.intraday_oos_panel_v5 import build_t1_quote_panel
+        from core.tail_shadow_audit_v5 import audit_tail_shadow_history
         from core.tail_shadow_evaluation_v5 import join_shadow_scores, summarize_shadow_models
+        history = audit_tail_shadow_history(intraday_db, shadow_db, start, end)
+        invalid = [row for row in history if row.get('status') != 'verified']
+        if invalid:
+            details = ', '.join(f"{row['scheduler_run_id']}={row.get('status')}" for row in invalid[:5])
+            raise ValueError('影子历史完整性未通过: ' + details)
         panel = build_t1_quote_panel(intraday_db, start, end,
                                      is_trading_day=trading_day_fn)
         joined = join_shadow_scores(shadow_db, panel)
@@ -119,6 +125,7 @@ def _shadow_maturity(intraday_db, shadow_db, start, end, trading_day_fn):
                 'models': [], 'execution_verified': False, 'costs_applied': False}
     records = summary.astype(object).where(summary.notna(), None).to_dict('records')
     return {'status': 'available', 'reason': None, 'top_n': 5,
+            'verified_runs': len(history),
             'models': records, 'execution_verified': False,
             'costs_applied': False,
             'notice': '报价代理成熟度，不参与 production_ready；需统一账本成交与成本证据。'}
