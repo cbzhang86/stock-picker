@@ -1,8 +1,7 @@
 """Conservative historical valuation lookup; never upgrades legacy provenance."""
-import sqlite3
-from contextlib import closing
 from datetime import datetime
-from pathlib import Path
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def valuation_as_of(path, code, decision_time):
@@ -16,14 +15,13 @@ def valuation_as_of(path, code, decision_time):
     if (not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit() or
             not isinstance(decision_time, datetime) or decision_time.tzinfo is not None):
         raise ValueError('证券代码或决策时间无效')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         rows = conn.execute('''SELECT date, code, pe, pb, total_mv, circ_mv, fetched_at
             FROM valuation_snapshot WHERE code=? AND date(date)=date AND date<=? AND fetched_at IS NOT NULL
               AND datetime(fetched_at)>=datetime(date||' 00:00:00')
               AND datetime(fetched_at)<=datetime(?)
             ORDER BY date DESC, datetime(fetched_at) DESC, fetched_at DESC''',
-            (code, decision_time.date().isoformat(), decision_time.isoformat()))
+            (code, decision_time.date().isoformat(), decision_time.isoformat())).fetchall()
         row = None
         for candidate in rows:
             try:

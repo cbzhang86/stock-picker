@@ -67,6 +67,10 @@ def read_snapshot(path, code, *, as_of, required_date, start_date, source=None):
         return None
     if not isinstance(as_of, datetime) or as_of.tzinfo is not None:
         raise ValueError('as_of 必须是无时区北京时间')
+    # This renewable cache is read once per symbol during full-market prewarm;
+    # copying the whole database for every lookup would violate the production
+    # latency budget. Frozen evidence and audit databases use
+    # ``sqlite_read_snapshot`` instead.
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.execute('BEGIN')
         rows = conn.execute('''SELECT snapshot_id,source,retrieved_at,adjustment,volume_unit,amount_unit FROM kline_snapshots_v5

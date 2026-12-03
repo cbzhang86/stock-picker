@@ -1,4 +1,5 @@
 import ast
+import io
 import json
 import os
 import sqlite3
@@ -117,6 +118,15 @@ class TestV5IsolatedVerifier(unittest.TestCase):
                     if isinstance(target, ast.Name) and target.id == "IMPORT_PACKAGES":
                         values[target.id] = ast.literal_eval(node.value)
         self.assertEqual(values["IMPORT_PACKAGES"], ("core", "strategies", "reports", "feedback"))
+
+    def test_console_stream_falls_back_when_host_encoding_rejects_unicode(self):
+        from scripts.verify_v5_isolated import _write_console
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+        _write_console("status ⚠\n", stream=stream)
+        stream.flush()
+        self.assertEqual(raw.getvalue().decode("ascii").splitlines(), ["status \\u26a0"])
 
 
 if __name__ == "__main__":

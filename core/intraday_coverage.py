@@ -1,8 +1,7 @@
 """Read-only coverage audit for genuinely captured intraday snapshots."""
-import sqlite3
-from contextlib import closing
 from datetime import datetime, time, timedelta
-from pathlib import Path
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def audit_snapshot_coverage(path, trading_days, *, decision_time=time(14, 50), max_age_seconds=120):
@@ -16,9 +15,8 @@ def audit_snapshot_coverage(path, trading_days, *, decision_time=time(14, 50), m
             any(isinstance(d, datetime) or not hasattr(d, 'year') for d in days) or
             not isinstance(decision_time, time) or decision_time.tzinfo is not None or max_age_seconds <= 0):
         raise ValueError('需要递增且唯一的已核验交易日及有效时效阈值')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
     result = []
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         for day in days:
             at = datetime.combine(day, decision_time)
             earliest = at - timedelta(seconds=max_age_seconds)

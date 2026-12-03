@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from core.execution_ledger import ExecutionLedger, Order
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def _optional_columns(conn, table, fields):
@@ -156,8 +157,7 @@ def save_ledger(db_path, run_id, ledger, metadata=None):
 
 def load_ledger(db_path, run_id, is_trading_day, can_cancel=None):
     """Restore a saved run from a read-only snapshot for research continuation."""
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path, missing_as_sqlite_error=True) as conn:
         conn.execute('BEGIN')
         if conn.execute('SELECT version FROM ledger_schema_v5').fetchall() != [(1,)]:
             raise ValueError('不支持的账本版本')

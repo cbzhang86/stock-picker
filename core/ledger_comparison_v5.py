@@ -1,15 +1,13 @@
 """Compare immutable research ledgers under the same declared assumptions."""
 import json
 import math
-import sqlite3
 import statistics
-from contextlib import closing
-from pathlib import Path
 
 from core.execution_evidence_v5 import audit_execution_evidence
 from core.ledger_store import load_ledger
 from core.ledger_metrics import performance_from_ledger
 from core.research_gate import compare_candidate
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def compare_ledger_runs(db_path, candidate_id, baseline_id, *, is_trading_day,
@@ -17,8 +15,7 @@ def compare_ledger_runs(db_path, candidate_id, baseline_id, *, is_trading_day,
     """Compare net equity returns; metadata equality is necessary, not proof."""
     if not candidate_id or not baseline_id or candidate_id == baseline_id:
         raise ValueError('候选和基准必须是不同的研究记录')
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path, missing_as_sqlite_error=True) as conn:
         def metadata(run_id):
             row = conn.execute('SELECT metadata FROM ledger_runs_v5 WHERE run_id=?', (run_id,)).fetchone()
             if row is None:

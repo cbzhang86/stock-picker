@@ -4,18 +4,21 @@ Recovered content is explicitly stale and must not be used as a live signal.
 Existing files are never overwritten. This command does not submit orders.
 """
 import argparse
-import sqlite3
-from contextlib import closing
+import sys
 from datetime import date
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def recover(db_path, report_dir, day):
     parsed = date.fromisoformat(day)
     if parsed.isoformat() != day:
         raise ValueError('日期须为 YYYY-MM-DD')
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path, missing_as_sqlite_error=True) as conn:
         row = conn.execute('SELECT report_text,briefing_text,created_at FROM recommendation_outbox_v5 WHERE date=?',
                            (day,)).fetchone()
     if row is None:

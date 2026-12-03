@@ -44,6 +44,18 @@ TEST_COUNT_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s")
 SMOKE_COUNT_RE = re.compile(r"TOTAL\s+PASS\s+(\d+)\s+FAIL\s+(\d+)")
 
 
+def _write_console(line: str, stream=None) -> None:
+    """Stream child output even when the host console cannot encode Unicode."""
+    stream = stream or sys.stdout
+    try:
+        stream.write(line)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = line.encode(encoding, errors="backslashreplace").decode(encoding)
+        stream.write(safe)
+    stream.flush()
+
+
 def _beijing_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
 
@@ -254,7 +266,7 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
         for line in process.stdout:
             captured.append(line)
             log.write(line)
-            print(line, end="", flush=True)
+            _write_console(line)
     return_code = process.wait()
     finished = _beijing_now()
     output = "".join(captured)

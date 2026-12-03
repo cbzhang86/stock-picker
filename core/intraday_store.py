@@ -1,9 +1,7 @@
 """Read recorded V5 observations as they were available at a decision time."""
-import sqlite3
-from contextlib import closing
-from pathlib import Path
-
 import pandas as pd
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def read_quote_history(path, code, start_date, as_of):
@@ -19,8 +17,7 @@ def read_quote_history(path, code, start_date, as_of):
     code = str(code)
     if len(code) != 6 or not code.isascii() or not code.isdigit():
         raise ValueError('证券代码必须为六位数字')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         columns = {row[1] for row in conn.execute('PRAGMA table_info(intraday_quotes_v5)')}
         row_received = ('COALESCE(q.quote_received_at,q.received_at)'
                         if 'quote_received_at' in columns else 'q.received_at')

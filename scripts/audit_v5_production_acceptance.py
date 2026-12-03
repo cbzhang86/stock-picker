@@ -12,7 +12,6 @@ import argparse
 import json
 import sqlite3
 import sys
-from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -21,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.scheduler_receipts_v5 import load_receipts
 from core.model_release_evidence_v5 import audit_model_release_evidence
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 
 
@@ -151,8 +151,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                  and row.get('exit_code') == 0}
     snapshots, snapshot_errors = [], []
     try:
-        uri = Path(intraday_db).resolve().as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
+        with sqlite_read_snapshot(intraday_db, missing_as_sqlite_error=True) as conn:
             for day in days:
                 receipt = successes.get(day.isoformat())
                 row = ({'status': 'receipt_missing', 'fresh_coverage': None} if receipt is None

@@ -8,6 +8,8 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
+from core.sqlite_read_snapshot import sqlite_read_snapshot
+
 
 def append_minutes(path, code, frame, *, source, retrieved_at, frequency='1m_requested',
                    adjustment_recorded='source_unverified'):
@@ -64,8 +66,7 @@ def minutes_as_of(path, code, *, as_of, source):
     if (not isinstance(as_of, datetime) or as_of.tzinfo is not None or
             not isinstance(source, str) or not source.strip()):
         raise ValueError('需要无时区北京时间和单一来源')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         conn.execute('BEGIN')
         candidates = conn.execute('''SELECT id,retrieved_at FROM minute_snapshots_v5
             WHERE code=? AND source=? AND retrieved_at<=?

@@ -8,8 +8,14 @@ files while a connection is open. This tool is never invoked automatically.
 """
 import argparse
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def migrate(db_path, backup_path):
@@ -25,8 +31,8 @@ def migrate(db_path, backup_path):
         # A separate read connection can back up the last committed state,
         # including committed WAL pages, while the writer lock is held.
         backup.touch(exist_ok=False)
-        uri = db.resolve().as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(str(backup))) as dst:
+        with sqlite_read_snapshot(db, missing_as_sqlite_error=True) as src, \
+                closing(sqlite3.connect(str(backup))) as dst:
             src.backup(dst)
             if dst.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise RuntimeError('备份校验失败')

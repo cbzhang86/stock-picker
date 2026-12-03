@@ -15,9 +15,18 @@ def _signature(path):
 
 
 @contextmanager
-def sqlite_read_snapshot(db_path):
-    """Copy a stable database/WAL pair so SQLite can create sidecars in isolation."""
+def sqlite_read_snapshot(db_path, *, missing_as_sqlite_error=False):
+    """Copy a stable database/WAL pair so SQLite can create sidecars in isolation.
+
+    Existing callers historically received ``FileNotFoundError``. Readers
+    migrated from SQLite ``mode=ro`` can request its ``OperationalError``
+    contract explicitly without ever creating an empty database.
+    """
     source = Path(db_path).resolve()
+    if not source.is_file():
+        if missing_as_sqlite_error:
+            raise sqlite3.OperationalError('unable to open database file')
+        raise FileNotFoundError(source)
     wal = source.with_name(source.name + '-wal')
     before = (_signature(source), _signature(wal))
     with tempfile.TemporaryDirectory(prefix='v5-sqlite-audit-') as directory:
@@ -28,4 +37,5 @@ def sqlite_read_snapshot(db_path):
         if before != (_signature(source), _signature(wal)):
             raise ValueError('源数据库或 WAL 在复制期间变化，请使用稳定的备份重试')
         with closing(sqlite3.connect(copy.as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.execute('PRAGMA query_only=ON')
             yield conn

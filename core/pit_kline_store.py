@@ -9,6 +9,8 @@ from datetime import datetime, time
 from decimal import Decimal
 from pathlib import Path
 
+from core.sqlite_read_snapshot import sqlite_read_snapshot
+
 
 def append_price(path, *, code, market_time, available_at, source, close):
     if not code or not source or not isinstance(market_time, datetime) or not isinstance(available_at, datetime):
@@ -36,8 +38,7 @@ def prices_as_of(path, code, decision_time, *, source):
         raise ValueError('决策时间必须为无时区北京时间')
     if not source:
         raise ValueError('必须指定单一来源，避免混合行情口径')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         rows = conn.execute('''SELECT market_time,available_at,source,close_raw FROM daily_prices_v5
             WHERE code=? AND market_time<=? AND available_at<=? AND source=?
             ORDER BY market_time,available_at,source''',

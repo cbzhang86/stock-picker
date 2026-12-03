@@ -8,6 +8,7 @@ import pandas as pd
 
 from core.exchange_status_v5 import exchange_exclusions_as_of
 from core.pit_universe import universe_as_of
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def append_status(path, *, code, effective_at, available_at, listed, st, source,
@@ -40,8 +41,7 @@ def append_status(path, *, code, effective_at, available_at, listed, st, source,
 def known_status_as_of(path, decision_time):
     if not isinstance(decision_time, datetime) or decision_time.tzinfo is not None:
         raise ValueError('需要无时区北京时间')
-    uri = Path(path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         conn.execute('BEGIN')
         columns = {row[1] for row in conn.execute('PRAGMA table_info(universe_events_v5)')}
         flags = ', '.join(field if field in columns else f'NULL AS {field}' for field in ('suspended', 'delisting'))

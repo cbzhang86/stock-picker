@@ -5,11 +5,11 @@ import hashlib
 import json
 import math
 import sqlite3
-from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
 from core.execution_costs_v5 import accumulator_from_schedule
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def _sha256(path):
@@ -80,7 +80,7 @@ def _ledger(path, evidence, reasons):
         return None
     candidate, baseline = evidence.get('candidate_run_id'), evidence.get('baseline_run_id')
     try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+        with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
             if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('integrity')
             rows = conn.execute('SELECT run_id,metadata FROM ledger_runs_v5 WHERE run_id IN (?,?)',

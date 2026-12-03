@@ -2,9 +2,14 @@
 import argparse
 import hashlib
 import sqlite3
-from contextlib import closing
+import sys
 from datetime import date, datetime, time
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def _audit_snapshot_link(intraday_db_path, provenance):
@@ -14,9 +19,8 @@ def _audit_snapshot_link(intraday_db_path, provenance):
     snapshot_times = {row[5] for row in provenance}
     if len(run_ids) != 1 or len(snapshot_times) != 1:
         return 'invalid'
-    uri = Path(intraday_db_path).resolve().as_uri() + '?mode=ro'
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
+        with sqlite_read_snapshot(intraday_db_path, missing_as_sqlite_error=True) as conn:
             snapshot = conn.execute('''SELECT received_codes,decision_eligible
                 FROM intraday_snapshots_v5 WHERE received_at=? AND scheduler_run_id=?''',
                 (next(iter(snapshot_times)), next(iter(run_ids)))).fetchone()
@@ -40,8 +44,7 @@ def _audit_snapshot_link(intraday_db_path, provenance):
 def audit_artifacts(db_path, day, intraday_db_path=None):
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError('日期须为 YYYY-MM-DD')
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path, missing_as_sqlite_error=True) as conn:
         conn.execute('BEGIN')
         outbox = conn.execute('SELECT report_text,briefing_text,created_at FROM recommendation_outbox_v5 WHERE date=?',
                               (day,)).fetchone()

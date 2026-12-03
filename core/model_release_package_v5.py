@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from core.ledger_comparison_v5 import compare_ledger_runs
 from core.model_release_evidence_v5 import audit_model_release_evidence
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 _REVIEW_REASONS = {
@@ -30,8 +31,7 @@ def _sha256(path):
 
 
 def _metadata(source_db, candidate_id, baseline_id):
-    uri = Path(source_db).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(source_db, missing_as_sqlite_error=True) as conn:
         rows = conn.execute('SELECT run_id,metadata FROM ledger_runs_v5 WHERE run_id IN (?,?)',
                             (candidate_id, baseline_id)).fetchall()
     if len(rows) != 2 or {row[0] for row in rows} != {candidate_id, baseline_id}:
@@ -43,8 +43,7 @@ def _metadata(source_db, candidate_id, baseline_id):
 
 
 def _backup(source_db, destination):
-    source_uri = Path(source_db).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(source_uri, uri=True)) as source, \
+    with sqlite_read_snapshot(source_db, missing_as_sqlite_error=True) as source, \
             closing(sqlite3.connect(destination)) as target:
         source.backup(target)
         if target.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':

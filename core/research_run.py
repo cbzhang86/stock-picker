@@ -2,9 +2,7 @@
 import hashlib
 import json
 import math
-import sqlite3
 from collections.abc import Mapping
-from contextlib import closing
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -17,6 +15,7 @@ from core.quote_replay import audit_halted_marks, replay
 from core.recommendation_cohort_v5 import reconcile_signals
 from core.signal_order_v5 import order_from_signal, verified_signal_fields
 from core.t1_exit_audit_v5 import audit_closed_lot_exits, audit_open_lots_t1, audit_t1_discipline, index_session_halts
+from core.sqlite_read_snapshot import sqlite_read_snapshot
 
 
 def event_digest(events):
@@ -199,8 +198,7 @@ def verify_saved_signal_cohort(metadata, ledger, is_trading_day):
 
 def audit_research_cohort(db_path, run_id, is_trading_day):
     """Rebuild the saved simulated cohort and T+1 audit without writing to SQLite."""
-    uri = Path(db_path).resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with sqlite_read_snapshot(db_path, missing_as_sqlite_error=True) as conn:
         row = conn.execute('SELECT metadata FROM ledger_runs_v5 WHERE run_id=?', (run_id,)).fetchone()
     if row is None:
         raise KeyError(run_id)

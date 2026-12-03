@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from core.sqlite_read_snapshot import sqlite_read_snapshot
+
 
 def append_universe(path, codes, *, observed_at, source):
     if (not isinstance(observed_at, datetime) or observed_at.tzinfo is not None or
@@ -37,7 +39,7 @@ def read_universe(path, *, as_of, max_age_seconds=1800):
     path = Path(path)
     if not path.is_file():
         return None
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+    with sqlite_read_snapshot(path, missing_as_sqlite_error=True) as conn:
         rows = conn.execute('''SELECT id,observed_at,source,count FROM universe_snapshot_v5
             WHERE observed_at<=? ORDER BY observed_at DESC,id DESC LIMIT 2''', (as_of.isoformat(),)).fetchall()
         if not rows:
