@@ -12,19 +12,27 @@ import numpy as np
 import pandas as pd
 
 from core.equal_weight_baseline_v5 import score_equal_weight
+from core.risk_filter import RiskFilter
 
 
 MODEL_SPECS = {
-    'tail_trend_equal_v1': {'pct_chg': 1, 'close_position': 1},
-    'tail_reversal_equal_v1': {'pct_chg': -1, 'close_position': -1},
+    'tail_trend_equal_v2': {'pct_chg': 1, 'close_position': 1},
+    'tail_reversal_equal_v2': {'pct_chg': -1, 'close_position': -1},
 }
 FEATURE_SPEC = {
-    'version': 1,
+    'version': 2,
     'factors': {
         'pct_chg': 'Tencent cumulative percent change at the recorded snapshot',
         'close_position': '(price-low)/(high-low), missing when high<=low',
     },
-    'eligibility': 'positive price, amount, bid1_price and ask1_price',
+    'eligibility': (
+        'positive price, amount, bid1_price and ask1_price; exclude names containing '
+        'ST or 退; exclude pct_chg at or beyond the production risk-filter proxies '
+        '(>=98% of the board upper limit or <=-95% of the board lower limit)'
+    ),
+    'eligibility_limitations': (
+        'listing age is unavailable in the point-in-time quote snapshot and is not inferred'
+    ),
     'scoring': 'within-snapshot average percentile rank; average ties; complete factors only',
     'evaluation': {
         'portfolio_top_n': 5,
@@ -45,7 +53,7 @@ def feature_spec_hash():
 
 
 def _score_frame(frame, signal_time):
-    required = {'code', 'price', 'high', 'low', 'pct_chg', 'amount',
+    required = {'code', 'name', 'price', 'high', 'low', 'pct_chg', 'amount',
                 'quote_received_at', 'ask1_price', 'bid1_price'}
     if frame is None or frame.empty or not required <= set(frame.columns):
         raise ValueError('影子评分缺少盘中字段')
@@ -70,7 +78,13 @@ def _score_frame(frame, signal_time):
     panel['pct_chg'] = pd.to_numeric(panel['pct_chg'], errors='coerce')
     panel['signal_time'] = signal_time
     panel['feature_available_at'] = available
-    tradable_reference = (price > 0) & (amount > 0) & (ask > 0) & (bid > 0)
+    names = panel['name'].fillna('').astype(str).str.upper()
+    board_limit = panel['code'].map(RiskFilter.get_board_limit)
+    pct_chg = panel['pct_chg']
+    risk_warning = names.str.contains('ST', regex=False) | names.str.contains('退', regex=False)
+    price_limit = (pct_chg >= board_limit * 0.98) | (pct_chg <= board_limit * -0.95)
+    tradable_reference = ((price > 0) & (amount > 0) & (ask > 0) & (bid > 0) &
+                          ~risk_warning & ~price_limit)
     panel = panel.loc[tradable_reference].copy()
     if panel.empty:
         raise ValueError('影子评分没有具备双边报价的证券')

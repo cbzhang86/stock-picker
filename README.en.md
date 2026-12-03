@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **Current development baseline**: At least 838 unit tests; consult the latest isolated test run for results. V5 is not production accepted.
+> **Current development baseline**: At least 839 unit tests; consult the latest isolated test run for results. V5 is not production accepted.
 >
 > **Historical status (2026-09-21)**: Code frozen (stable v-G), entering observation period. 565 unit tests + 9/0 gate all green.
 

@@ -19,12 +19,12 @@ class TailShadowAuditTests(unittest.TestCase):
         self.shadow = root / 'shadow.db'
         self.at = datetime(2026, 12, 3, 14, 50, 2)
         self.frame = pd.DataFrame([
-            {'code': '000001', 'quote_time': '20261203145000',
+            {'code': '000001', 'name': '甲公司', 'quote_time': '20261203145000',
              'quote_received_at': '2026-12-03T14:50:01', 'price': 10,
              'high': 10.1, 'low': 9.5, 'pct_chg': 2, 'volume': 100,
              'amount': 1000, 'bid1_price': 9.99, 'bid1_qty_raw': 1,
              'ask1_price': 10.01, 'ask1_qty_raw': 2},
-            {'code': '000002', 'quote_time': '20261203145000',
+            {'code': '000002', 'name': '乙公司', 'quote_time': '20261203145000',
              'quote_received_at': '2026-12-03T14:50:01', 'price': 9.6,
              'high': 10.2, 'low': 9.5, 'pct_chg': -2, 'volume': 100,
              'amount': 1000, 'bid1_price': 9.59, 'bid1_qty_raw': 1,

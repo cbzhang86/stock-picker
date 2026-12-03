@@ -27,7 +27,8 @@ class TailShadowEvaluationTests(unittest.TestCase):
         compact = day.replace('-', '')
         rows = []
         for index, price in enumerate(prices, 1):
-            rows.append({'code': f'{index:06d}', 'quote_time': compact + '145000',
+            rows.append({'code': f'{index:06d}', 'name': f'样本{index}',
+                'quote_time': compact + '145000',
                 'quote_received_at': day + 'T14:50:01', 'price': price,
                 'pre_close': 10, 'open': 10, 'high': max(price, 10) + 0.1,
                 'low': min(price, 10) - 0.1, 'pct_chg': (price / 10 - 1) * 100,

@@ -408,13 +408,13 @@ class ProductionRunnerTests(unittest.TestCase):
     def test_eligible_snapshot_records_shadow_scores_in_separate_database(self):
         import pandas as pd
         frame = pd.DataFrame([
-            {'code': '000001', 'quote_time': '20261202145000',
+            {'code': '000001', 'name': '甲公司', 'quote_time': '20261202145000',
              'quote_received_at': '2026-12-02T14:50:01', 'price': 10,
              'pre_close': 9.8, 'open': 9.9, 'high': 10.1, 'low': 9.5,
              'pct_chg': 2, 'turnover': 1, 'volume_ratio': 1.2,
              'volume': 100, 'amount': 1000, 'bid1_price': 9.99,
              'bid1_qty_raw': 1, 'ask1_price': 10.01, 'ask1_qty_raw': 2},
-            {'code': '000002', 'quote_time': '20261202145000',
+            {'code': '000002', 'name': '乙公司', 'quote_time': '20261202145000',
              'quote_received_at': '2026-12-02T14:50:01', 'price': 9.6,
              'pre_close': 9.8, 'open': 9.7, 'high': 10.2, 'low': 9.5,
              'pct_chg': -2, 'turnover': 1, 'volume_ratio': 1.2,
