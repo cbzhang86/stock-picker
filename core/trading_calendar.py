@@ -29,11 +29,13 @@ import logging
 import os
 import threading
 from datetime import datetime, date, timedelta, timezone
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CACHE_PATH = os.path.join(_ROOT, 'data', 'cache', 'trade_calendar.json')
+_RUNTIME_CACHE_PATH = os.path.join(_ROOT, 'data', 'run_state', 'v5_trade_calendar.json')
 _LOCK = threading.Lock()
 
 # 缓存覆盖年份范围（跨年后自动扩展）
@@ -51,18 +53,18 @@ def beijing_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
 
 
-def cached_trading_days_readonly(start, end):
-    """Return cached days only, without refreshing or writing the calendar file."""
+def _cached_days_from_path(path, sd, ed, *, require_fresh):
     try:
-        sd, ed = _to_date(start), _to_date(end)
-        if sd > ed:
-            return None
-        with open(_CACHE_PATH, encoding='utf-8') as fh:
+        with open(path, encoding='utf-8') as fh:
             data = json.load(fh)
         updated = _to_date(data['updated'])
         age = (beijing_now().date() - updated).days
         years = data['years']
-        if age < 0 or age > _CALENDAR_TTL_DAYS or any(not years.get(str(y)) for y in range(sd.year, ed.year + 1)):
+        is_runtime = Path(path).resolve() == Path(_RUNTIME_CACHE_PATH).resolve()
+        if is_runtime and data.get('source') != 'akshare.tool_trade_date_hist_sina':
+            return None
+        if ((require_fresh and (age < 0 or age > _CALENDAR_TTL_DAYS)) or
+                any(not years.get(str(y)) for y in range(sd.year, ed.year + 1))):
             return None
         dates = set()
         for year in range(sd.year, ed.year + 1):
@@ -77,9 +79,27 @@ def cached_trading_days_readonly(start, end):
             # A partial-year cache cannot establish that a missing day is a holiday.
             if min(year_days).month != 1 or min(year_days).day > 15 or max(year_days).month != 12 or max(year_days).day < 15:
                 return None
+            if is_runtime and len(set(year_days)) < 200:
+                return None
         return sorted(dates)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
+
+
+def _readonly_cache_paths():
+    return tuple(dict.fromkeys((_RUNTIME_CACHE_PATH, _CACHE_PATH)))
+
+
+def cached_trading_days_readonly(start, end):
+    """Return fresh cached days without refreshing or writing either cache."""
+    sd, ed = _to_date(start), _to_date(end)
+    if sd > ed:
+        return None
+    for path in _readonly_cache_paths():
+        days = _cached_days_from_path(path, sd, ed, require_fresh=True)
+        if days is not None:
+            return days
+    return None
 
 
 def is_trading_day_readonly(day=None):
@@ -99,22 +119,57 @@ def cached_trading_day_hint(day=None):
     """
     try:
         target = _to_date(day)
-        with open(_CACHE_PATH, encoding='utf-8') as fh:
-            data = json.load(fh)
-        _to_date(data['updated'])
-        values = data['years'][str(target.year)]
-        year_days = []
-        for value in values:
-            parsed = _to_date(value)
-            if parsed.year != target.year:
-                return None
-            year_days.append(parsed)
-        if (not year_days or min(year_days).month != 1 or min(year_days).day > 15 or
-                max(year_days).month != 12 or max(year_days).day < 15):
-            return None
-        return target in set(year_days)
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        for path in _readonly_cache_paths():
+            days = _cached_days_from_path(path, target, target, require_fresh=False)
+            if days is not None:
+                return target in days
         return None
+    except (ValueError, TypeError):
+        return None
+
+
+def refresh_v5_runtime_calendar(*, path=None, now=None, fetch_fn=None):
+    """Atomically save a validated free-source calendar without touching user cache."""
+    path = Path(path or _RUNTIME_CACHE_PATH)
+    now = now or beijing_now()
+    if not isinstance(now, datetime) or now.tzinfo is not None:
+        raise ValueError('now 必须是无时区北京时间')
+    if fetch_fn is None:
+        import akshare as ak
+        fetch_fn = ak.tool_trade_date_hist_sina
+    frame = fetch_fn()
+    try:
+        values = frame['trade_date']
+    except (KeyError, TypeError) as exc:
+        raise ValueError('免费源交易日历缺少 trade_date') from exc
+    years = {}
+    for value in values:
+        parsed = _to_date(value)
+        years.setdefault(str(parsed.year), set()).add(parsed.isoformat())
+    target = sorted(_to_date(value) for value in years.get(str(now.year), ()))
+    if (len(target) < 200 or min(target).month != 1 or min(target).day > 15 or
+            max(target).month != 12 or max(target).day < 15):
+        raise ValueError(f'免费源未提供完整 {now.year} 年交易日历')
+    payload = {'updated': now.date().isoformat(),
+               'retrieved_at_beijing': now.isoformat(),
+               'source': 'akshare.tool_trade_date_hist_sina',
+               'years': {year: sorted(days) for year, days in years.items()}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
+    try:
+        with temporary.open('x', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    return {'path': str(path.resolve()), 'updated': payload['updated'],
+            'source': payload['source'], 'years': sorted(payload['years']),
+            'target_year_days': len(target)}
 
 
 def last_trading_day_readonly(day=None):
