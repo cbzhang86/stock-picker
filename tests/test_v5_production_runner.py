@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from core.model_challengers_v5 import challenger_artifact_hash
 from core.scheduler_receipts_v5 import load_receipts, successful_receipt, write_receipt
 from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
@@ -53,6 +54,24 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertFalse(errors)
         self.assertEqual(stored[0]['outcome'], 'pre_schedule_briefing_ready')
         self.assertIsNone(successful_receipt(self.receipts, date(2026, 12, 2)))
+
+    def test_frozen_challenger_is_passed_to_child_only_when_present(self):
+        artifact = self.root / 'references' / 'v5_elastic_net_proxy_artifact_20261204.json'
+        artifact.parent.mkdir()
+        artifact.write_text('{}', encoding='utf-8')
+        path, digest = self._briefing()
+        payload = {'version': 1, 'status': 'reference', 'briefing_path': str(path),
+                   'briefing_sha256': digest}
+        proc = MagicMock(returncode=0,
+                         stdout=HOST_BRIEFING_PREFIX + json.dumps(payload) + '\n', stderr='')
+        times = iter([datetime(2026, 12, 2, 9, 15), datetime(2026, 12, 2, 9, 16)])
+        with patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
+             patch('scripts.run_v5_production.subprocess.run', return_value=proc) as child:
+            code, _ = run_production(root=self.root, receipts_dir=self.receipts,
+                                     logs_dir=self.logs, now_fn=lambda: next(times))
+        self.assertEqual(code, 0)
+        self.assertEqual(child.call_args.kwargs['env']['V5_MODEL_CHALLENGER_ARTIFACT'],
+                         str(artifact))
 
     def test_pre_schedule_briefings_do_not_consume_daemon_attempts(self):
         for index in range(3):
@@ -661,11 +680,27 @@ class ProductionRunnerTests(unittest.TestCase):
         intraday = self.root / 'shadow-quotes.db'
         shadow = self.root / 'shadow-scores.db'
         model_shadow = self.root / 'model-shadow.db'
+        challenger = {
+            'version': 1, 'model_id': 'elastic_net_return_proxy_v1',
+            'model_family': 'ElasticNet', 'training_data_convention': 'daily_close_proxy',
+            'release_eligible': False, 'features': ['hot_theme', 'liq_dev'],
+            'train_end_exclusive': '2026-06-30T00:00:00', 'train_rows': 100,
+            'train_days': 20, 'imputer_median': [50.0, 50.0],
+            'scaler_mean': [50.0, 50.0], 'scaler_scale': [10.0, 10.0],
+            'coefficients': [0.01, -0.01], 'intercept': 0.0, 'alpha': 0.001,
+            'l1_ratio': 0.5, 'warning': 'shadow only',
+            'metadata': {'forward_activation_not_before': '2026-12-02T14:50:00'},
+        }
+        challenger['artifact_hash'] = challenger_artifact_hash(challenger)
+        artifact_path = self.root / 'challenger.json'
+        artifact_path.write_text(json.dumps(challenger), encoding='utf-8')
         with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-shadow',
                                        'V5_SCHEDULED_DATE': '2026-12-02',
                                        'V5_INTRADAY_DB': str(intraday),
                                        'V5_TAIL_SHADOW_DB': str(shadow),
-                                       'V5_MODEL_SHADOW_DB': str(model_shadow)}, clear=False):
+                                       'V5_MODEL_SHADOW_DB': str(model_shadow),
+                                       'V5_MODEL_CHALLENGER_ARTIFACT': str(artifact_path)},
+                        clear=False):
             result = _persist_scheduler_snapshot(strategy, [{'skip_reason': 'model gate'}])
         self.assertEqual(result[0]['tail_shadow_score_rows'], 4)
         self.assertEqual(result[0]['model_shadow_feature_rows'], 2)
@@ -675,6 +710,9 @@ class ProductionRunnerTests(unittest.TestCase):
             self.assertEqual(conn.execute('select count(*) from tail_shadow_scores_v5').fetchone()[0], 4)
         with closing(sqlite3.connect(model_shadow)) as conn:
             self.assertEqual(conn.execute('select count(*) from model_shadow_features_v5').fetchone()[0], 2)
+            scores = json.loads(conn.execute(
+                'select challenger_scores_json from model_shadow_features_v5 limit 1').fetchone()[0])
+            self.assertEqual(set(scores), {'elastic_net_return_proxy_v1'})
 
 
 if __name__ == '__main__':

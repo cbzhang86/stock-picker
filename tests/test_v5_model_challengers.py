@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 import numpy as np
@@ -7,9 +8,13 @@ import pandas as pd
 
 from core.model_challengers_v5 import (
     FROZEN_G_WEIGHTS_V1,
+    challenger_artifact_hash,
     evaluate_challengers,
+    fit_elastic_net_artifact,
     fit_challengers,
     frozen_g_spec_hash,
+    load_challenger_artifact,
+    score_elastic_net_artifact,
 )
 from scripts.research_v5_model_challengers import (
     _load_production_g,
@@ -105,6 +110,34 @@ class ChallengerModelTests(unittest.TestCase):
             panel, [*self.FEATURES, 'future_only_feature'], cutoff)
         self.assertNotIn('future_only_feature', usable)
         self.assertIn('future_only_feature', excluded)
+
+    def test_frozen_elastic_net_artifact_replays_and_detects_tamper(self):
+        panel = _panel()
+        artifact = fit_elastic_net_artifact(
+            panel, self.FEATURES, '2026-02-10',
+            metadata={'forward_activation_not_before': '2026-12-07T14:50:00'})
+        scores = score_elastic_net_artifact(panel.loc[:7, self.FEATURES], artifact)
+        self.assertEqual(len(scores), 8)
+        self.assertTrue(np.isfinite(scores).all())
+        self.assertEqual(artifact['artifact_hash'], challenger_artifact_hash(artifact))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'artifact.json'
+            path.write_text(json.dumps(artifact), encoding='utf-8')
+            self.assertEqual(load_challenger_artifact(path), artifact)
+            tampered = dict(artifact)
+            tampered['intercept'] += 0.01
+            path.write_text(json.dumps(tampered), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '摘要'):
+                load_challenger_artifact(path)
+
+    def test_frozen_artifact_excludes_incomplete_training_day(self):
+        panel = _panel()
+        baseline = fit_elastic_net_artifact(panel, self.FEATURES, '2026-02-10')
+        affected_day = pd.Timestamp('2026-01-09')
+        mask = pd.to_datetime(panel['signal_time']).dt.normalize().eq(affected_day)
+        panel.loc[mask.idxmax(), 'label_available_at'] = pd.NaT
+        artifact = fit_elastic_net_artifact(panel, self.FEATURES, '2026-02-10')
+        self.assertEqual(artifact['train_rows'], baseline['train_rows'] - mask.sum())
 
 
 if __name__ == '__main__':

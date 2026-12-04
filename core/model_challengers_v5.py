@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -139,6 +140,106 @@ def _fixed_models(*, include_lightgbm=True):
             models['lightgbm_return_v1'] = LGBMRegressor(**common)
             models['lightgbm_win_v1'] = LGBMClassifier(**common)
     return models, skipped
+
+
+def challenger_artifact_hash(artifact):
+    if not isinstance(artifact, dict):
+        raise ValueError('挑战者工件无效')
+    payload = {key: value for key, value in artifact.items()
+               if key != 'artifact_hash'}
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_challenger_artifact(path):
+    artifact = json.loads(Path(path).read_text(encoding='utf-8'))
+    expected = artifact.get('artifact_hash') if isinstance(artifact, dict) else None
+    if not expected or expected != challenger_artifact_hash(artifact):
+        raise ValueError('挑战者工件摘要不一致')
+    return artifact
+
+
+def fit_elastic_net_artifact(panel, features, train_end, *, metadata=None):
+    """Freeze the transparent fixed ElasticNet pipeline for future shadows."""
+    features = list(features)
+    _validate_inputs(panel, features)
+    cutoff = pd.Timestamp(train_end)
+    if pd.isna(cutoff) or cutoff.tzinfo is not None:
+        raise ValueError('挑战者训练截止时间无效')
+    signal = pd.to_datetime(panel['signal_time'], errors='coerce')
+    label_end = pd.to_datetime(panel['label_end'], errors='coerce')
+    available = pd.to_datetime(panel['label_available_at'], errors='coerce')
+    returns = pd.to_numeric(panel['net_return'], errors='coerce')
+    training = signal < cutoff
+    immature = (label_end.isna() | available.isna() | (available >= cutoff) |
+                ~np.isfinite(returns))
+    incomplete_days = set(signal[training & immature].dt.normalize())
+    train = panel.loc[training & ~signal.dt.normalize().isin(incomplete_days)].copy()
+    if train.empty or returns.loc[train.index].nunique() < 2:
+        raise ValueError('冻结挑战者没有足够成熟训练标签')
+    x_train = _numeric_features(train, features)
+    if x_train.isna().all().any():
+        missing = x_train.columns[x_train.isna().all()].tolist()
+        raise ValueError('冻结挑战者训练特征整列缺失: ' + ','.join(missing))
+    model = _fixed_models(include_lightgbm=False)[0]['elastic_net_return_v1']
+    model.fit(x_train, returns.loc[train.index])
+    imputer = model.named_steps['simpleimputer']
+    scaler = model.named_steps['standardscaler']
+    estimator = model.named_steps['elasticnet']
+    artifact = {
+        'version': 1,
+        'model_id': 'elastic_net_return_proxy_v1',
+        'model_family': 'ElasticNet',
+        'training_data_convention': 'daily_close_proxy',
+        'release_eligible': False,
+        'features': features,
+        'train_end_exclusive': cutoff.isoformat(),
+        'train_rows': int(len(train)),
+        'train_days': int(signal.loc[train.index].dt.normalize().nunique()),
+        'imputer_median': [float(value) for value in imputer.statistics_],
+        'scaler_mean': [float(value) for value in scaler.mean_],
+        'scaler_scale': [float(value) for value in scaler.scale_],
+        'coefficients': [float(value) for value in estimator.coef_],
+        'intercept': float(estimator.intercept_),
+        'alpha': float(estimator.alpha),
+        'l1_ratio': float(estimator.l1_ratio),
+        'warning': ('完整T日日线训练的代理模型，只允许从冻结后的未来14:50横截面做影子预测；'
+                    '不得修改生产G排名或解释为可交易收益'),
+        'metadata': dict(metadata or {}),
+    }
+    artifact['artifact_hash'] = challenger_artifact_hash(artifact)
+    return artifact
+
+
+def score_elastic_net_artifact(values, artifact):
+    """Replay the frozen pipeline from auditable numeric JSON only."""
+    if (not isinstance(values, pd.DataFrame) or values.empty or
+            not isinstance(artifact, dict) or artifact.get('version') != 1 or
+            artifact.get('model_id') != 'elastic_net_return_proxy_v1' or
+            artifact.get('release_eligible') is not False or
+            artifact.get('artifact_hash') != challenger_artifact_hash(artifact)):
+        raise ValueError('冻结挑战者矩阵或工件无效')
+    features = artifact.get('features')
+    if not isinstance(features, list) or not features or len(features) != len(set(features)):
+        raise ValueError('冻结挑战者特征无效')
+    arrays = [artifact.get(name) for name in
+              ('imputer_median', 'scaler_mean', 'scaler_scale', 'coefficients')]
+    if any(not isinstance(row, list) or len(row) != len(features) for row in arrays):
+        raise ValueError('冻结挑战者参数维度无效')
+    parameters = np.asarray(arrays, dtype=float)
+    intercept = float(artifact.get('intercept'))
+    if (not np.isfinite(parameters).all() or not math.isfinite(intercept) or
+            (parameters[2] <= 0).any()):
+        raise ValueError('冻结挑战者参数数值无效')
+    numeric = _numeric_features(values.reindex(columns=features), features)
+    filled = numeric.fillna(pd.Series(parameters[0], index=features))
+    prediction = ((filled.to_numpy(dtype=float) - parameters[1]) /
+                  parameters[2]) @ parameters[3] + intercept
+    if not np.isfinite(prediction).all():
+        raise ValueError('冻结挑战者预测非有限')
+    return pd.Series(prediction, index=values.index,
+                     name=artifact['model_id'])
 
 
 def fit_challengers(panel, features, train_end, test_start, test_end, *,

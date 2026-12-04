@@ -1,0 +1,78 @@
+{
+  "alpha": 0.001,
+  "artifact_hash": "5a95904d11334e8b1c57841438f957d200ed063f5260d3d12ebd0b8517649c9e",
+  "coefficients": [
+    0.0019794245593685368,
+    0.00020915410275852556,
+    0.0,
+    0.0,
+    -0.0,
+    -0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "features": [
+    "hot_theme",
+    "liq_dev",
+    "reversal_20d",
+    "vol_dev",
+    "volatility",
+    "momentum",
+    "technical",
+    "volume_price",
+    "dragon_tiger"
+  ],
+  "imputer_median": [
+    50.0,
+    50.0,
+    49.99031945788964,
+    49.99031945788964,
+    50.0,
+    50.00968054211036,
+    63.0,
+    71.71029444934769,
+    50.0
+  ],
+  "intercept": -0.002277710709312907,
+  "l1_ratio": 0.5,
+  "metadata": {
+    "forward_activation_not_before": "2026-12-07T14:50:00",
+    "selection_report": "references/v5_model_challenger_proxy_20261204.json",
+    "selection_report_sha256": "52076f9c1b5614a215cf061086f819371b523363709da6f8520eede819d76e83",
+    "selection_rule": "proxy report winner among production-dependency-free linear challengers",
+    "training_window_end": "2026-06-30",
+    "training_window_start": "2024-01-01"
+  },
+  "model_family": "ElasticNet",
+  "model_id": "elastic_net_return_proxy_v1",
+  "release_eligible": false,
+  "scaler_mean": [
+    50.306848348495976,
+    49.994348057388834,
+    49.991095501328445,
+    49.99062865494073,
+    49.99439236154112,
+    50.008904498671555,
+    64.3091753396413,
+    69.60930626184437,
+    50.0
+  ],
+  "scaler_scale": [
+    2.4582129812009454,
+    28.06867340217213,
+    28.316865728629377,
+    27.50645997565713,
+    28.320134655210175,
+    28.316865728629377,
+    19.723298702259523,
+    11.018176364463725,
+    1.0
+  ],
+  "train_days": 599,
+  "train_end_exclusive": "2026-06-30T00:00:00",
+  "train_rows": 2766448,
+  "training_data_convention": "daily_close_proxy",
+  "version": 1,
+  "warning": "完整T日日线训练的代理模型，只允许从冻结后的未来14:50横截面做影子预测；不得修改生产G排名或解释为可交易收益"
+}

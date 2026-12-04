@@ -109,11 +109,15 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
         log_path = logs_dir / f'v5_production_{scheduled_date:%Y%m%d}_{run_id}.log'
         command = [sys.executable, '-u', str(root / 'scripts' / 'daily_job.py'),
                    '--time-mode', 'auto', '--host-briefing', '--scheduled-date', scheduled_date.isoformat()]
+        challenger_artifact = (root / 'references' /
+                               'v5_elastic_net_proxy_artifact_20261204.json')
         child_env = {**os.environ, 'PYTHONUTF8': '1', 'V5_SCHEDULER_TRIGGER': trigger,
                      'V5_SCHEDULER_RUN_ID': run_id,
                      'V5_SCHEDULED_DATE': scheduled_date.isoformat(),
                       'V5_TAIL_SHADOW_DB': str(root / 'data' / 'cache' / 'tail_shadow_v5.db'),
                       'V5_MODEL_SHADOW_DB': str(root / 'data' / 'cache' / 'model_shadow_v5.db')}
+        if challenger_artifact.is_file():
+            child_env['V5_MODEL_CHALLENGER_ARTIFACT'] = str(challenger_artifact)
         try:
             proc = subprocess.run(command, cwd=str(root), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout_seconds,

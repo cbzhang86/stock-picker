@@ -84,6 +84,9 @@ Get-Content 'data\run_state\v5_acceptance_latest.json'
 
 # 下一次合格 14:50 运行后应出现独立模型影子库；它只留研究证据，不改变生产评分
 Get-Item 'data\cache\model_shadow_v5.db' -ErrorAction SilentlyContinue
+
+# 核对冻结 ElasticNet 工件；release_eligible 必须保持 false
+python -c "from core.model_challengers_v5 import load_challenger_artifact; print(load_challenger_artifact('references/v5_elastic_net_proxy_artifact_20261204.json'))"
 ```
 
 `v5_acceptance_latest.json` 是最近一次自动生产运行生成的快照。首次部署新版本后、下一次生产任务完成前，它可能仍显示旧版本的门禁文字。需要即时复核当前代码口径时，运行只读审计；返回码 1 表示总验收尚未通过，不等同于审计程序故障：
@@ -190,4 +193,4 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 已冻结生产 G，并完成 Logistic、ElasticNet、梯度提升树、LightGBM 和三组 G 消融的同窗口日线代理初筛。该初筛使用完整 T 日数据，不代表 14:50 可得性或真实成交，结果文件明确禁止放行；其作用是把值得投入真实前向样本的算法从猜测变成可复查清单。
 
-生产任务现会把合格 14:50 横截面的 G 因子矩阵写到独立 `data/cache/model_shadow_v5.db`，供后续用相同真实时点、相同 T+1 标签和相同成本比较。DSH 不需要安装 LightGBM 来运行生产推荐；只有研究挑战者训练需要 `pip install -r requirements-research.txt`。在模型阶段 D 通过前，不得覆盖 `data/weights/v1.json`，也不得把代理报告中的高收益写进生产简报。
+生产任务现会把合格 14:50 横截面的 G 因子矩阵写到独立 `data/cache/model_shadow_v5.db`，并从 2026-12-07 14:50 起同时保存冻结 ElasticNet 的前向分数，供后续用相同真实时点、相同 T+1 标签和相同成本比较。这个 ElasticNet 只由完整日线代理训练，工件固定 `release_eligible=false`；它不参与生产排序、简报选股或权重更新。DSH 不需要安装 LightGBM 来运行生产推荐；只有研究挑战者训练需要 `pip install -r requirements-research.txt`。在模型阶段 D 通过前，不得覆盖 `data/weights/v1.json`，也不得把代理报告中的高收益写进生产简报。

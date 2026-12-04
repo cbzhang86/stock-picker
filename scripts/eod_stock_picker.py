@@ -123,10 +123,15 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
         model_shadow_path = os.environ.get('V5_MODEL_SHADOW_DB')
         if decision_eligible and model_shadow_path and model_rows:
             try:
+                from core.model_challengers_v5 import load_challenger_artifact
                 from core.model_shadow_v5 import record_model_shadow
+                artifact_path = os.environ.get('V5_MODEL_CHALLENGER_ARTIFACT')
+                artifact = (load_challenger_artifact(artifact_path)
+                            if artifact_path else None)
                 model_shadow = record_model_shadow(
                     model_shadow_path, model_rows, received,
-                    scheduler_run_id=run_id)
+                    scheduler_run_id=run_id,
+                    challenger_artifact=artifact)
                 evidence['model_shadow_feature_rows'] = model_shadow['feature_rows']
                 evidence['model_shadow_feature_spec_hash'] = model_shadow['feature_spec_hash']
                 for recommendation in recommendations:
@@ -136,6 +141,9 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
                     })
                 logger.info('已保存真实尾盘模型挑战者因子矩阵: %s 行',
                             model_shadow['feature_rows'])
+                if model_shadow['challenger_models']:
+                    logger.info('已保存冻结挑战者前向分数: %s',
+                                ','.join(model_shadow['challenger_models']))
             except Exception as exc:
                 logger.error('模型挑战者因子矩阵保存失败（不影响简报）: %s', exc)
         if not decision_eligible and any(rec.get('code') for rec in recommendations):
