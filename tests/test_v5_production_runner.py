@@ -577,19 +577,32 @@ class ProductionRunnerTests(unittest.TestCase):
                            universe_observed_at='2026-12-02T14:30:00', universe_source='test',
                            universe_codes=('000001', '000002'))
         strategy = MagicMock(_last_quote_snapshot=frame,
-                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2))
+                             _last_quote_completed_at=datetime(2026, 12, 2, 14, 50, 2),
+                             _last_diagnostics={'top_pool': [
+                                 {'code': '000001', 'score': 72,
+                                  'factor_scores': {'hot_theme': 80, 'liq_dev': 60,
+                                                    'reversal_20d': 55, 'volatility': 70}},
+                                 {'code': '000002', 'score': 68,
+                                  'factor_scores': {'hot_theme': 40, 'liq_dev': 90,
+                                                    'reversal_20d': 75, 'volatility': 65}},
+                             ]})
         intraday = self.root / 'shadow-quotes.db'
         shadow = self.root / 'shadow-scores.db'
+        model_shadow = self.root / 'model-shadow.db'
         with patch.dict('os.environ', {'V5_SCHEDULER_RUN_ID': 'run-shadow',
                                        'V5_SCHEDULED_DATE': '2026-12-02',
                                        'V5_INTRADAY_DB': str(intraday),
-                                       'V5_TAIL_SHADOW_DB': str(shadow)}, clear=False):
+                                       'V5_TAIL_SHADOW_DB': str(shadow),
+                                       'V5_MODEL_SHADOW_DB': str(model_shadow)}, clear=False):
             result = _persist_scheduler_snapshot(strategy, [{'skip_reason': 'model gate'}])
         self.assertEqual(result[0]['tail_shadow_score_rows'], 4)
+        self.assertEqual(result[0]['model_shadow_feature_rows'], 2)
         import sqlite3
         from contextlib import closing
         with closing(sqlite3.connect(shadow)) as conn:
             self.assertEqual(conn.execute('select count(*) from tail_shadow_scores_v5').fetchone()[0], 4)
+        with closing(sqlite3.connect(model_shadow)) as conn:
+            self.assertEqual(conn.execute('select count(*) from model_shadow_features_v5').fetchone()[0], 2)
 
 
 if __name__ == '__main__':

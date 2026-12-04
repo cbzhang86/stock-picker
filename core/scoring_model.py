@@ -871,7 +871,13 @@ class ScoringModel:
             #   ③ 池的构造与"是否产生推荐"完全无关（含未达标池）→ 消除幸存者偏差。
             diagnostics['top_pool'] = [
                 {'code': r.get('code', ''), 'name': r.get('name', ''),
-                 'score': round(float(r.get('score', 0.0)), 2)}
+                 'score': round(float(r.get('score', 0.0)), 2),
+                 'factor_scores': {
+                     name: (float(detail.get('raw_score'))
+                            if detail.get('data_available') is True and
+                            _is_finite_number(detail.get('raw_score')) else None)
+                     for name, detail in (r.get('breakdown') or {}).items()
+                 }}
                 for r in results[:200] if r.get('code')
             ]
 

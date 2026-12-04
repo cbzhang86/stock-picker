@@ -1,0 +1,5 @@
+# Optional research-only dependencies. Production recommendation generation
+# does not import these packages unless a challenger study explicitly asks for
+# them. Keep LightGBM outside requirements.txt so a missing research package
+# cannot stop the 14:50 production path.
+lightgbm>=4.0,<5.0

@@ -77,6 +77,9 @@ Get-ChildItem 'data\run_state\v5_scheduler' -File |
 
 # 查看自动验收；production_ready=false 不妨碍查看正式候选，但禁止宣称模型已验收
 Get-Content 'data\run_state\v5_acceptance_latest.json'
+
+# 下一次合格 14:50 运行后应出现独立模型影子库；它只留研究证据，不改变生产评分
+Get-Item 'data\cache\model_shadow_v5.db' -ErrorAction SilentlyContinue
 ```
 
 `v5_acceptance_latest.json` 是最近一次自动生产运行生成的快照。首次部署新版本后、下一次生产任务完成前，它可能仍显示旧版本的门禁文字。需要即时复核当前代码口径时，运行只读审计；返回码 1 表示总验收尚未通过，不等同于审计程序故障：
@@ -95,6 +98,7 @@ python scripts/audit_v5_production_acceptance.py `
 - 回执中的简报文件存在且 SHA-256 一致；
 - 当日盘中快照 `decision_eligible=1`、覆盖率达到门禁；
 - 风险提示中明确保留 G 模型 14:50 同口径证据不足的说明。
+- 当次正式运行日志包含“已保存真实尾盘模型挑战者因子矩阵”，且 `model_shadow_v5.db` 的运行标识与当次调度一致；缺失时不得把该日计入挑战模型 OOS 样本。
 
 ### 4.3 只在自动任务漏跑时人工补执行
 
@@ -174,3 +178,9 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 - **阶段 D——模型验收：** 至少 60 个独立 OOS 日，统一账本扣费后净期望为正，相对冻结基准的配对置信区间下界为正，并完成分年度、市场状态、多重检验和人工批准。
 
 只有阶段 D 才能把 `production_ready` 解释为模型与生产链共同通过；在此之前，正式候选仍须控制仓位并由人独立判断。
+
+## 9. 模型挑战赛当前状态
+
+已冻结生产 G，并完成 Logistic、ElasticNet、梯度提升树、LightGBM 和三组 G 消融的同窗口日线代理初筛。该初筛使用完整 T 日数据，不代表 14:50 可得性或真实成交，结果文件明确禁止放行；其作用是把值得投入真实前向样本的算法从猜测变成可复查清单。
+
+生产任务现会把合格 14:50 横截面的 G 因子矩阵写到独立 `data/cache/model_shadow_v5.db`，供后续用相同真实时点、相同 T+1 标签和相同成本比较。DSH 不需要安装 LightGBM 来运行生产推荐；只有研究挑战者训练需要 `pip install -r requirements-research.txt`。在模型阶段 D 通过前，不得覆盖 `data/weights/v1.json`，也不得把代理报告中的高收益写进生产简报。

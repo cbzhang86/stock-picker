@@ -58,7 +58,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _persist_scheduler_quote_frame(frame, received, recommendations):
+def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=None):
     """Persist one exact full-market quote frame used by a V5 run.
 
     Manual and test invocations remain side-effect free unless the audited
@@ -120,6 +120,24 @@ def _persist_scheduler_quote_frame(frame, received, recommendations):
                 # Research capture is deliberately non-publishing and cannot
                 # convert a valid briefing into a production failure.
                 logger.error('尾盘影子评分保存失败（不影响简报）: %s', exc)
+        model_shadow_path = os.environ.get('V5_MODEL_SHADOW_DB')
+        if decision_eligible and model_shadow_path and model_rows:
+            try:
+                from core.model_shadow_v5 import record_model_shadow
+                model_shadow = record_model_shadow(
+                    model_shadow_path, model_rows, received,
+                    scheduler_run_id=run_id)
+                evidence['model_shadow_feature_rows'] = model_shadow['feature_rows']
+                evidence['model_shadow_feature_spec_hash'] = model_shadow['feature_spec_hash']
+                for recommendation in recommendations:
+                    recommendation.update({
+                        'model_shadow_feature_rows': model_shadow['feature_rows'],
+                        'model_shadow_feature_spec_hash': model_shadow['feature_spec_hash'],
+                    })
+                logger.info('已保存真实尾盘模型挑战者因子矩阵: %s 行',
+                            model_shadow['feature_rows'])
+            except Exception as exc:
+                logger.error('模型挑战者因子矩阵保存失败（不影响简报）: %s', exc)
         if not decision_eligible and any(rec.get('code') for rec in recommendations):
             status = recommendations[0].get('data_source_status') if recommendations else None
             return [{'skip_reason': '生产快照不具备正式决策资格：' + str(eligibility_reason),
@@ -137,6 +155,7 @@ def _persist_scheduler_snapshot(strategy, recommendations):
         getattr(strategy, '_last_quote_snapshot', None),
         getattr(strategy, '_last_quote_completed_at', None),
         recommendations,
+        model_rows=(getattr(strategy, '_last_diagnostics', None) or {}).get('top_pool'),
     )
 
 

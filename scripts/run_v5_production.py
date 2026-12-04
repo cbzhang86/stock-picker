@@ -112,7 +112,8 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
         child_env = {**os.environ, 'PYTHONUTF8': '1', 'V5_SCHEDULER_TRIGGER': trigger,
                      'V5_SCHEDULER_RUN_ID': run_id,
                      'V5_SCHEDULED_DATE': scheduled_date.isoformat(),
-                     'V5_TAIL_SHADOW_DB': str(root / 'data' / 'cache' / 'tail_shadow_v5.db')}
+                      'V5_TAIL_SHADOW_DB': str(root / 'data' / 'cache' / 'tail_shadow_v5.db'),
+                      'V5_MODEL_SHADOW_DB': str(root / 'data' / 'cache' / 'model_shadow_v5.db')}
         try:
             proc = subprocess.run(command, cwd=str(root), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout_seconds,
