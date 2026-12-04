@@ -250,3 +250,10 @@
 - **不替换 G。** ElasticNet 分数不进入生产候选排序、简报或 `data/weights/v1.json`；即使影子写入失败，也不把缺失记录伪装成模型证据。审计会从保存的因子矩阵重放 G 消融和 ElasticNet，并检测工件、分数或生效时间篡改。
 - **下一验收门槛不变。** 日线代理中 ElasticNet 只有热点和成交额偏离系数非零，说明其可解释性较强，也提示结果可能集中依赖两个因子。必须继续取得至少 60 个冻结后真实 14:50 独立交易日，使用 T+1 可成交退出和统一账本净收益，验证相对冻结 G 的配对区间、回撤、市场状态稳定性和多重检验；未通过前不得宣称提高胜率或盈利。
 - **隔离发布门禁。** 正式隔离入口通过 V5 315 项、全项目 903 项和动态冒烟 35/35；SQLite 快照、源状态守卫和测试副本清理均通过。证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261204T234910-7c624743\manifest.json`。该结果证明冻结、接线和篡改审计实现通过，不替代未来 60 日真实前向绩效证据。
+
+## 2026-12-05 模型主线升级：冻结挑战者自动成熟度评估
+
+- **不再只采集分数。** `core/model_shadow_evaluation_v5.py` 从独立模型影子库重放冻结 G、三组 G 消融和 ElasticNet 的全部分数，按每个模型自己的当日横截面重新确定 Top 3，再严格连接下一交易日同一尾盘时点的入场卖一与退出买一。信号、因子、工件或保存分数被篡改时评估拒绝；T+1 快照缺失时整组保持未成熟，不按零收益处理，也不删除亏损证券。
+- **自动统计但不虚报成交。** 新的成熟度报告给出 cohort、成熟行、胜率、Profit Factor、盈亏比、日收益、Sharpe 和回撤报价代理；达到 20 个对齐交易日后自动计算相对冻结 G 的配对区块 Bootstrap 区间。所有输出固定 `execution_verified=false`、`costs_applied=false`，因为一级报价没有证明盘口数量、排队、部分成交、人工实际委托和最低佣金。
+- **统一验收可见。** `scripts/audit_v5_model_shadow.py` 提供独立只读报告；生产验收和守护进程的滚动验收新增 `model_challenger_maturity`，但该字段只监控研究采集，不参与 `production_ready`。真正放行仍要求统一成交账本、冻结费用表、至少 60 个独立 OOS 日以及分年度、市场状态、多重检验和人工批准。
+- **隔离发布门禁。** 正式隔离入口通过 V5 318 项、全项目 906 项和动态冒烟 35/35；82 个运行模块导入、SQLite 快照、源状态守卫和隔离副本清理全部通过。证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261205T000711-1dd53de2\manifest.json`。

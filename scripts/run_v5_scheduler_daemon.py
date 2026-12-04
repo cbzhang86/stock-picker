@@ -442,6 +442,7 @@ def write_acceptance_snapshot(day, *, root=ROOT, receipts_dir=RECEIPTS,
                       start, day, minimum_trading_days=ACCEPTANCE_TRADING_DAYS,
                       model_evidence_path=model_evidence_path,
                       shadow_db=Path(root) / 'data' / 'cache' / 'tail_shadow_v5.db',
+                      model_shadow_db=Path(root) / 'data' / 'cache' / 'model_shadow_v5.db',
                       shadow_start=evidence_start, trading_day_fn=trading_day_fn)
     _atomic_json(path, report)
     return {key: report.get(key) for key in

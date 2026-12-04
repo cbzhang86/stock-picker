@@ -130,13 +130,17 @@ class ProductionAcceptanceTests(unittest.TestCase):
             self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
             minimum_trading_days=1, trading_day_fn=lambda _: True,
             model_evidence_path=self._evidence(), model_gate_reasons=[],
-            shadow_db=self.root / 'missing-shadow.db')
+            shadow_db=self.root / 'missing-shadow.db',
+            model_shadow_db=self.root / 'missing-model-shadow.db')
         self.assertTrue(report['production_ready'])
         self.assertEqual(report['shadow_maturity']['status'], 'unavailable')
         self.assertFalse(report['shadow_maturity']['execution_verified'])
         self.assertFalse(report['shadow_maturity']['costs_applied'])
         self.assertEqual(report['shadow_maturity']['start'], '2026-12-02')
         self.assertEqual(report['shadow_maturity']['end'], '2026-12-02')
+        self.assertEqual(report['model_challenger_maturity']['status'], 'unavailable')
+        self.assertFalse(report['model_challenger_maturity']['execution_verified'])
+        self.assertFalse(report['model_challenger_maturity']['costs_applied'])
 
     def test_model_evidence_is_bound_to_frozen_artifacts(self):
         self._day()

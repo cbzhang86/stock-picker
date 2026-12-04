@@ -131,11 +131,32 @@ def _shadow_maturity(intraday_db, shadow_db, start, end, trading_day_fn):
             'notice': '报价代理成熟度，不参与 production_ready；需统一账本成交与成本证据。'}
 
 
+def _model_shadow_maturity(intraday_db, model_shadow_db, start, end, trading_day_fn):
+    """Report frozen G/ElasticNet OOS maturity without treating quotes as fills."""
+    try:
+        from core.intraday_oos_panel_v5 import build_t1_quote_panel
+        from core.model_shadow_evaluation_v5 import (
+            join_model_shadow_scores, summarize_model_shadow,
+        )
+        panel = build_t1_quote_panel(intraday_db, start, end,
+                                     is_trading_day=trading_day_fn)
+        joined = join_model_shadow_scores(model_shadow_db, panel)
+        summary = summarize_model_shadow(joined, top_n=3)
+    except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+        return {'status': 'unavailable', 'reason': str(exc), 'top_n': 3,
+                'models': [], 'comparisons_vs_g': [],
+                'execution_verified': False, 'costs_applied': False}
+    return {'status': 'available', 'reason': None, **summary,
+            'notice': ('冻结模型的 T+1 买一/卖一报价代理成熟度；不含数量、排队、'
+                       '部分成交或费用，不参与 production_ready。')}
+
+
 def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 minimum_trading_days=5, minimum_oos_days=60,
                                 min_fresh_coverage=0.98, max_age_seconds=120,
                                 model_evidence_path=None, shadow_db=None, trading_day_fn=None,
-                                shadow_start=None, model_gate_reasons=None):
+                                shadow_start=None, model_shadow_db=None,
+                                model_gate_reasons=None):
     if not 0 < min_fresh_coverage <= 1 or max_age_seconds <= 0:
         raise ValueError('快照覆盖率或时效阈值无效')
     if trading_day_fn is None:
@@ -168,6 +189,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                          and not snapshot_errors and all(row['status'] == 'verified' for row in snapshots))
     shadow_days = []
     shadow_maturity = None
+    model_challenger_maturity = None
     if shadow_db is not None:
         from core.tail_shadow_audit_v5 import audit_tail_shadow_collection
         for day in days:
@@ -182,6 +204,12 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             intraday_db, shadow_db, shadow_start, end, trading_day_fn)
         shadow_maturity['start'] = shadow_start.isoformat()
         shadow_maturity['end'] = end.isoformat()
+    if model_shadow_db is not None:
+        model_shadow_start = shadow_start or start
+        model_challenger_maturity = _model_shadow_maturity(
+            intraday_db, model_shadow_db, model_shadow_start, end, trading_day_fn)
+        model_challenger_maturity['start'] = model_shadow_start.isoformat()
+        model_challenger_maturity['end'] = end.isoformat()
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:
@@ -198,6 +226,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             'snapshot_errors': snapshot_errors, 'calendar_unknown_days': unknown,
             'shadow_research_days': shadow_days,
             'shadow_maturity': shadow_maturity,
+            'model_challenger_maturity': model_challenger_maturity,
             'model_gate_reasons': list(model_gate_reasons),
             'model_evidence_reasons': evidence_reasons,
             'model_evidence_summary': evidence,
@@ -216,6 +245,8 @@ def main():
     parser.add_argument('--model-evidence', type=Path)
     parser.add_argument('--shadow-db', type=Path,
                         default=ROOT / 'data' / 'cache' / 'tail_shadow_v5.db')
+    parser.add_argument('--model-shadow-db', type=Path,
+                        default=ROOT / 'data' / 'cache' / 'model_shadow_v5.db')
     parser.add_argument('--minimum-trading-days', type=int, default=5)
     parser.add_argument('--minimum-oos-days', type=int, default=60)
     parser.add_argument('--min-fresh-coverage', type=float, default=0.98)
@@ -228,7 +259,7 @@ def main():
         min_fresh_coverage=args.min_fresh_coverage,
         max_age_seconds=args.max_age_seconds,
         model_evidence_path=args.model_evidence,
-        shadow_db=args.shadow_db)
+        shadow_db=args.shadow_db, model_shadow_db=args.model_shadow_db)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['production_ready'] else 1
 

@@ -476,6 +476,8 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertEqual(captured['kwargs']['model_evidence_path'],
                          self.root / 'data' / 'run_state' / 'v5_model_release_evidence.json')
         self.assertEqual(captured['kwargs']['shadow_start'], date(2026, 12, 1))
+        self.assertEqual(captured['kwargs']['model_shadow_db'],
+                         self.root / 'data' / 'cache' / 'model_shadow_v5.db')
 
     def test_daemon_acceptance_uses_latest_five_trading_days_but_keeps_long_shadow_history(self):
         days = ('2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04',
