@@ -12,6 +12,7 @@ from reports.short_delivery import HOST_BRIEFING_PREFIX
 from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
 from scripts.run_v5_scheduler_daemon import (acceptance_snapshot_needed, daemon_tick,
+                                             calendar_refresh_decision,
                                              prewarm_decision, scheduler_decision,
                                              write_acceptance_snapshot)
 from scripts.eod_stock_picker import _collect_reference_quotes, _persist_scheduler_snapshot
@@ -223,6 +224,89 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertIsNone(successful_receipt(self.receipts, date(2026, 12, 2)))
         self.assertEqual(scheduler_decision(datetime(2026, 12, 2, 14, 50), self.receipts),
                          ('run', 1))
+
+    def test_unknown_calendar_refreshes_once_before_prewarm(self):
+        state = self.root / 'calendar-refresh.json'
+        refresh = MagicMock(return_value={'updated': '2027-01-04', 'target_year_days': 242})
+        action, detail = daemon_tick(
+            datetime(2027, 1, 4, 14, 15), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            calendar_refresh_state=state, calendar_refresh_fn=refresh,
+            trading_day_fn=lambda _: None,
+            now_fn=lambda: datetime(2027, 1, 4, 14, 15, 5))
+        self.assertEqual(action, 'calendar_refresh')
+        self.assertTrue(detail['success'])
+        refresh.assert_called_once()
+        next_action, saved = calendar_refresh_decision(
+            datetime(2027, 1, 4, 14, 16), state_path=state,
+            trading_day_fn=lambda _: None)
+        self.assertEqual(next_action, 'calendar_refresh_attempted')
+        self.assertTrue(saved['success'])
+
+    def test_failed_calendar_refresh_has_bounded_delayed_retry(self):
+        state = self.root / 'calendar-refresh.json'
+        refresh = MagicMock(side_effect=RuntimeError('offline'))
+        action, detail = daemon_tick(
+            datetime(2027, 1, 4, 14, 15), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            calendar_refresh_state=state, calendar_refresh_fn=refresh,
+            trading_day_fn=lambda _: None,
+            now_fn=lambda: datetime(2027, 1, 4, 14, 15, 5))
+        self.assertEqual(action, 'calendar_refresh')
+        self.assertFalse(detail['success'])
+        self.assertIn('offline', detail['reason'])
+        self.assertEqual(calendar_refresh_decision(
+            datetime(2027, 1, 4, 14, 16), state_path=state,
+            trading_day_fn=lambda _: None)[0], 'calendar_refresh_retry_wait')
+        second_action, second_detail = daemon_tick(
+            datetime(2027, 1, 4, 14, 17, 6), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            calendar_refresh_state=state, calendar_refresh_fn=refresh,
+            trading_day_fn=lambda _: None,
+            now_fn=lambda: datetime(2027, 1, 4, 14, 17, 10))
+        self.assertEqual(second_action, 'calendar_refresh')
+        self.assertEqual(second_detail['attempts'], 2)
+        self.assertEqual(calendar_refresh_decision(
+            datetime(2027, 1, 4, 14, 18), state_path=state,
+            trading_day_fn=lambda _: None)[0], 'calendar_refresh_attempted')
+        self.assertEqual(refresh.call_count, 2)
+
+    def test_december_proactively_refreshes_unknown_next_year(self):
+        state = self.root / 'calendar-refresh.json'
+        refresh = MagicMock(return_value={'updated': '2026-12-16',
+                                          'target_year_days': 242})
+
+        def coverage(day):
+            return True if day.year == 2026 else None
+
+        action, detail = daemon_tick(
+            datetime(2026, 12, 16, 14, 15), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            calendar_refresh_state=state, calendar_refresh_fn=refresh,
+            trading_day_fn=coverage,
+            now_fn=lambda: datetime(2026, 12, 16, 14, 15, 5))
+        self.assertEqual(action, 'calendar_refresh')
+        self.assertTrue(detail['success'])
+        refresh.assert_called_once()
+
+    def test_known_calendar_does_not_schedule_refresh(self):
+        self.assertEqual(calendar_refresh_decision(
+            datetime(2026, 12, 4, 14, 15), state_path=self.root / 'unused.json',
+            trading_day_fn=lambda _: True), (None, None))
+
+    def test_calendar_refresh_subprocess_timeout_is_bounded_and_recorded(self):
+        state = self.root / 'calendar-refresh.json'
+        with patch('scripts.run_v5_scheduler_daemon.subprocess.run',
+                   side_effect=subprocess.TimeoutExpired(['refresh'], 90)) as child:
+            action, detail = daemon_tick(
+                datetime(2027, 1, 4, 14, 15), root=self.root,
+                receipts_dir=self.receipts, logs_dir=self.logs,
+                calendar_refresh_state=state, trading_day_fn=lambda _: None,
+                now_fn=lambda: datetime(2027, 1, 4, 14, 16, 30))
+        self.assertEqual(action, 'calendar_refresh')
+        self.assertFalse(detail['success'])
+        self.assertIn('timed out', detail['reason'])
+        self.assertEqual(child.call_args.kwargs['timeout'], 90)
 
     def test_failed_prewarm_has_bounded_retry(self):
         state = self.root / 'prewarm.json'

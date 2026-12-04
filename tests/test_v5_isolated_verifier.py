@@ -11,6 +11,7 @@ from pathlib import Path
 
 from scripts.verify_v5_isolated import (
     PROJECT_ROOT,
+    _run_suite,
     _should_exclude,
     snapshot_project,
 )
@@ -127,6 +128,33 @@ class TestV5IsolatedVerifier(unittest.TestCase):
         _write_console("status ⚠\n", stream=stream)
         stream.flush()
         self.assertEqual(raw.getvalue().decode("ascii").splitlines(), ["status \\u26a0"])
+
+    def test_suite_timeout_terminates_child_and_records_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            artifacts = root / "artifacts"
+            workspace.mkdir()
+            artifacts.mkdir()
+            result = _run_suite(
+                "v5",
+                [
+                    sys.executable,
+                    "-c",
+                    "import time; print('started', flush=True); time.sleep(30)",
+                ],
+                workspace,
+                artifacts,
+                timeout_seconds=0.2,
+            )
+
+            self.assertFalse(result["passed"])
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["timeout_seconds"], 0.2)
+            self.assertNotEqual(result["return_code"], 0)
+            log = Path(result["log"]).read_text(encoding="utf-8")
+            self.assertIn("started", log)
+            self.assertIn("TIMEOUT", log)
 
 
 if __name__ == "__main__":

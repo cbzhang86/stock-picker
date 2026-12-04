@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 import time as time_module
 from datetime import datetime, time, timedelta
@@ -30,8 +31,13 @@ HEARTBEAT = ROOT / 'data' / 'run_state' / 'v5_scheduler_daemon.json'
 ACCEPTANCE = ROOT / 'data' / 'run_state' / 'v5_acceptance_latest.json'
 MODEL_EVIDENCE = ROOT / 'data' / 'run_state' / 'v5_model_release_evidence.json'
 PREWARM_STATE = ROOT / 'data' / 'run_state' / 'v5_universe_prewarm.json'
+CALENDAR_REFRESH_STATE = ROOT / 'data' / 'run_state' / 'v5_calendar_refresh.json'
 MAX_ATTEMPTS_PER_DAY = 3
 RETRY_SECONDS = 120
+CALENDAR_REFRESH_START = time(14, 15)
+CALENDAR_REFRESH_END = time(14, 25)
+CALENDAR_REFRESH_TIMEOUT_SECONDS = 90
+MAX_CALENDAR_REFRESH_ATTEMPTS = 2
 PREWARM_START = time(14, 25)
 PREWARM_END = time(14, 45)
 MAX_PREWARM_ATTEMPTS = 2
@@ -85,6 +91,72 @@ def _load_prewarm_state(path, day):
 def _fresh_universe(root, now):
     from core.v5_universe_cache import read_universe
     return read_universe(Path(root) / 'data' / 'cache' / 'universe_v5.db', as_of=now)
+
+
+def _load_calendar_refresh_state(path, day):
+    path = Path(path)
+    if not path.is_file():
+        return {'date': day.isoformat(), 'attempts': 0, 'success': False,
+                'finished_at_beijing': None}
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'日历刷新状态不可读: {exc}') from exc
+    if not isinstance(value, dict):
+        raise ValueError('日历刷新状态格式无效')
+    if value.get('date') != day.isoformat():
+        return {'date': day.isoformat(), 'attempts': 0, 'success': False,
+                'finished_at_beijing': None}
+    if (type(value.get('attempts')) is not int or value['attempts'] < 0 or
+            not isinstance(value.get('success'), bool)):
+        raise ValueError('日历刷新状态字段无效')
+    return value
+
+
+def calendar_refresh_decision(now, *, state_path=CALENDAR_REFRESH_STATE,
+                              trading_day_fn=None):
+    """Refresh before prewarm when current or imminent next-year coverage is unknown."""
+    if not CALENDAR_REFRESH_START <= now.time() < CALENDAR_REFRESH_END:
+        return None, None
+    if trading_day_fn is None:
+        from core.trading_calendar import is_trading_day_readonly
+        trading_day_fn = is_trading_day_readonly
+    current_state = trading_day_fn(now.date())
+    next_year_state = True
+    if now.month == 12 and now.day >= 15:
+        next_year_probe = now.date().replace(year=now.year + 1, month=1, day=15)
+        next_year_state = trading_day_fn(next_year_probe)
+    if current_state is not None and next_year_state is not None:
+        return None, None
+    try:
+        saved = _load_calendar_refresh_state(state_path, now.date())
+    except ValueError as exc:
+        return 'calendar_refresh_state_error', str(exc)
+    if saved.get('success') or saved['attempts'] >= MAX_CALENDAR_REFRESH_ATTEMPTS:
+        return 'calendar_refresh_attempted', saved
+    finished = saved.get('finished_at_beijing')
+    if finished:
+        try:
+            elapsed = (now - datetime.fromisoformat(finished)).total_seconds()
+        except (TypeError, ValueError):
+            return 'calendar_refresh_state_error', '日历刷新完成时间无效'
+        if elapsed < RETRY_SECONDS:
+            return 'calendar_refresh_retry_wait', max(0, int(RETRY_SECONDS - elapsed))
+    return 'calendar_refresh_run', saved['attempts'] + 1
+
+
+def _run_calendar_refresh(root, timeout_seconds=CALENDAR_REFRESH_TIMEOUT_SECONDS):
+    command = [sys.executable, str(Path(root) / 'scripts' / 'refresh_v5_trade_calendar.py'),
+               '--output', str(Path(root) / 'data' / 'run_state' / 'v5_trade_calendar.json')]
+    process = subprocess.run(command, cwd=str(root), capture_output=True, text=True,
+                             encoding='utf-8', errors='replace', timeout=timeout_seconds)
+    if process.returncode != 0:
+        detail = (process.stderr or process.stdout or '').strip()[-500:]
+        raise RuntimeError(f'calendar_refresh_exit_{process.returncode}: {detail}')
+    try:
+        return json.loads(process.stdout)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError('日历刷新输出不是有效 JSON') from exc
 
 
 def prewarm_decision(now, *, root=ROOT, state_path=PREWARM_STATE,
@@ -155,8 +227,28 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
 def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                 run_fn=run_production, prewarm_state=PREWARM_STATE,
                 prewarm_fn=None, universe_fn=_fresh_universe, trading_day_fn=None,
-                calendar_hint_fn=None, now_fn=_now):
+                calendar_hint_fn=None, calendar_refresh_state=CALENDAR_REFRESH_STATE,
+                calendar_refresh_fn=None, now_fn=_now):
     now = now or now_fn()
+    refresh_action, refresh_detail = calendar_refresh_decision(
+        now, state_path=calendar_refresh_state, trading_day_fn=trading_day_fn)
+    if refresh_action == 'calendar_refresh_run':
+        if calendar_refresh_fn is None:
+            calendar_refresh_fn = lambda: _run_calendar_refresh(root)
+        try:
+            summary = calendar_refresh_fn()
+            success, reason = True, None
+        except Exception as exc:
+            summary, success, reason = None, False, str(exc)
+        checked = now_fn()
+        saved = {'version': 1, 'date': now.date().isoformat(),
+                 'attempts': refresh_detail, 'success': success,
+                 'finished_at_beijing': checked.isoformat(),
+                 'summary': summary, 'reason': reason}
+        _atomic_json(calendar_refresh_state, saved)
+        return 'calendar_refresh', saved
+    if refresh_action is not None:
+        return refresh_action, refresh_detail
     prewarm_action, prewarm_detail = prewarm_decision(
         now, root=root, state_path=prewarm_state, trading_day_fn=trading_day_fn,
         calendar_hint_fn=calendar_hint_fn, universe_fn=universe_fn)

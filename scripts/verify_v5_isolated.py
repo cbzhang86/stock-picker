@@ -28,6 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -42,6 +43,11 @@ EXCLUDED_NAMES = {"Thumbs.db"}
 LOCK_SUFFIX = ".lock"
 TEST_COUNT_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s")
 SMOKE_COUNT_RE = re.compile(r"TOTAL\s+PASS\s+(\d+)\s+FAIL\s+(\d+)")
+SUITE_TIMEOUT_SECONDS = {
+    "v5": 600,
+    "full": 900,
+    "smoke": 600,
+}
 
 
 def _write_console(line: str, stream=None) -> None:
@@ -239,7 +245,40 @@ def _suite_commands(suite: str) -> Iterable[tuple[str, list[str]]]:
         yield "smoke", [sys.executable, "scripts/verify_runtime_smoke.py"]
 
 
-def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) -> dict:
+def _terminate_process_tree(process: subprocess.Popen) -> None:
+    """Stop the entire isolated suite tree without touching production jobs."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(process.pid, 15)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _run_suite(
+    name: str,
+    command: list[str],
+    workspace: Path,
+    artifacts: Path,
+    *,
+    timeout_seconds: float | None = None,
+) -> dict:
     log_path = artifacts / f"{name}.log"
     env = os.environ.copy()
     env.update({
@@ -249,6 +288,16 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
         "STOCK_PICKER_ISOLATED_TEST_ROOT": str(workspace),
     })
     started = _beijing_now()
+    timeout_seconds = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(SUITE_TIMEOUT_SECONDS[name])
+    )
+    popen_options = {}
+    if os.name == "nt":
+        popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_options["start_new_session"] = True
     process = subprocess.Popen(
         command,
         cwd=workspace,
@@ -259,15 +308,39 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        **popen_options,
     )
     captured: list[str] = []
     assert process.stdout is not None
-    with log_path.open("w", encoding="utf-8", newline="\n") as log:
+    timed_out = False
+
+    def stream_output(log) -> None:
         for line in process.stdout:
             captured.append(line)
             log.write(line)
+            log.flush()
             _write_console(line)
-    return_code = process.wait()
+
+    with log_path.open("w", encoding="utf-8", newline="\n") as log:
+        reader = threading.Thread(target=stream_output, args=(log,), daemon=True)
+        reader.start()
+        try:
+            return_code = process.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            message = f"\nTIMEOUT: suite exceeded {timeout_seconds:g} seconds; terminating process tree.\n"
+            captured.append(message)
+            log.write(message)
+            log.flush()
+            _write_console(message)
+            _terminate_process_tree(process)
+            return_code = process.returncode if process.returncode is not None else -1
+        reader.join(timeout=10)
+        if reader.is_alive():
+            process.stdout.close()
+            reader.join(timeout=2)
+        else:
+            process.stdout.close()
     finished = _beijing_now()
     output = "".join(captured)
     match = TEST_COUNT_RE.search(output)
@@ -279,7 +352,9 @@ def _run_suite(name: str, command: list[str], workspace: Path, artifacts: Path) 
         "name": name,
         "command": command,
         "return_code": return_code,
-        "passed": return_code == 0,
+        "passed": return_code == 0 and not timed_out,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout_seconds,
         "test_count": test_count,
         "reported_seconds": float(match.group(2)) if match else None,
         "wall_seconds": round((finished - started).total_seconds(), 3),
