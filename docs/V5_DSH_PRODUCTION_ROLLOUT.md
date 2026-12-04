@@ -103,11 +103,21 @@ python scripts/run_v5_production.py `
 
 ## 5. 安装、重启与回滚
 
-安装或重新注册当前用户调度：
+首次安装当前用户调度：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
-  -File scripts/install_v5_user_scheduler.ps1
+  -File scripts/install_v5_user_scheduler.ps1 -Install
+```
+
+已有登录项时，安装器会拒绝覆盖。需要重新注册或重启时，先确认命令行确为本项目，再按顺序执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File scripts/install_v5_user_scheduler.ps1 -Uninstall
+
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File scripts/install_v5_user_scheduler.ps1 -Install
 ```
 
 回滚调度但保留所有证据：
