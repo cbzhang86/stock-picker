@@ -125,14 +125,19 @@ class DataQualityMonitor:
 
     @staticmethod
     def liq_dev_decision_time_reason():
-        """G's documented same-day factor is not the prior-close factor.
+        """Return no hard stop after the operator-authorized staged release.
 
-        The available daily history ends at the preceding close. The replacement
-        same-time intraday feature currently has no verified historical sample
-        or independent OOS result. A later release must explicitly remove this
-        gate only after the matching factor and its evidence are reviewed.
+        The evidence gap remains material and is exposed by
+        :meth:`liq_dev_decision_time_notice`. Removing this one gate does not
+        make the model production-accepted and does not relax data, execution,
+        cost or independent-OOS checks.
         """
-        return 'G模型当日成交额因子尚无可验证的14:50口径及独立样本外证据'
+        return None
+
+    @staticmethod
+    def liq_dev_decision_time_notice():
+        return ('G模型当日成交额因子尚无严格同口径的14:50历史样本及独立样本外证据；'
+                '本次按人工授权分阶段启用，仅供人工决策，不代表模型或生产验收通过')
 
     @staticmethod
     def short_model_validation_reason():

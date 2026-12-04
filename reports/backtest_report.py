@@ -215,6 +215,12 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         lines.append(f"股票池范围：{recommendations[0].get('universe_description', '未记录')}")
         lines.append("")
 
+    if mode == 'short':
+        for notice in (recommendations[0].get('model_notices') or []):
+            lines.append(f"  ⚠️ 模型风险提示：{notice}")
+        if recommendations[0].get('model_notices'):
+            lines.append("")
+
     # 门槛过滤零推荐：策略返回的是"元信息条目"（无 code，携带最高分标的），
     # 单独在此渲染，避免落入下方按 code 的逐条渲染产生 N/A 行（2026-09-14）
     if recommendations[0].get('no_qualified'):

@@ -155,7 +155,7 @@ class QuoteFreshnessTests(unittest.TestCase):
         self.assertIn('数据时效熔断', result[0]['skip_reason'])
         strategy._assess_market.assert_not_called()
 
-    def test_unvalidated_same_day_g_factor_blocks_formal_recommendations(self):
+    def test_operator_authorized_g_factor_continues_with_visible_notice(self):
         from strategies.short_term import ShortTermStrategy
         strategy = ShortTermStrategy.__new__(ShortTermStrategy)
         self.quotes['quote_time'] = '20261110144930'
@@ -165,12 +165,15 @@ class QuoteFreshnessTests(unittest.TestCase):
         strategy.scoring_model = Mock()
         strategy.scoring_model.get_weights.return_value = {'liq_dev': 0.14}
         strategy._emit_run_context = Mock()
-        strategy._assess_market = Mock()
+        strategy._assess_market = Mock(return_value={
+            'total': 0, 'level': '极差市', 'skip': True, 'details': {}})
+        strategy.shadow_enabled = False
         with patch('core.trading_calendar.beijing_now', return_value=self.now):
             result = strategy.run()
-        self.assertIn('模型口径熔断', result[0]['skip_reason'])
-        strategy.scoring_model.rank_stocks.assert_not_called()
-        strategy._assess_market.assert_not_called()
+        self.assertIn('市场赚钱效应较差', result[0]['skip_reason'])
+        strategy._assess_market.assert_called_once()
+        self.assertIsNone(DataQualityMonitor.liq_dev_decision_time_reason())
+        self.assertIn('人工授权分阶段启用', strategy._model_notices[0])
 
     def test_unvalidated_alternative_weights_cannot_bypass_model_gate(self):
         from strategies.short_term import ShortTermStrategy
@@ -189,6 +192,15 @@ class QuoteFreshnessTests(unittest.TestCase):
             self.assertIn('模型口径熔断', result[0]['skip_reason'])
         strategy.scoring_model.rank_stocks.assert_not_called()
         strategy._assess_market.assert_not_called()
+
+    def test_g_factor_notice_is_rendered_in_briefing_and_report(self):
+        from reports.backtest_report import generate_daily_report
+        from scripts.eod_stock_picker import _short_briefing
+        notice = DataQualityMonitor.liq_dev_decision_time_notice()
+        rec = {'code': '000001', 'name': '测试', 'price': 10, 'score': 70,
+               'quote_cutoff': '20261204145000', 'model_notices': [notice]}
+        self.assertIn(notice, _short_briefing([rec]))
+        self.assertIn(notice, generate_daily_report([rec], 'short'))
 
 
 if __name__ == '__main__':

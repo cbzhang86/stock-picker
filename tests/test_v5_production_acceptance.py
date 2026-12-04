@@ -114,6 +114,16 @@ class ProductionAcceptanceTests(unittest.TestCase):
         self.assertTrue(report['formal_data_ready'])
         self.assertFalse(report['production_ready'])
 
+    def test_default_gate_keeps_general_oos_requirement_without_old_g_hard_stop(self):
+        self._day()
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True)
+        self.assertEqual(report['model_gate_reasons'],
+                         ['尾盘模型尚无同一执行成本口径的独立样本外验证证据'])
+        self.assertFalse(report['model_ready'])
+        self.assertFalse(report['production_ready'])
+
     def test_complete_evidence_and_open_gate_pass(self):
         self._day()
         report = audit_production_acceptance(

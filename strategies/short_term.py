@@ -13,6 +13,7 @@
 
 import json
 import logging
+import math
 import os
 import time
 from typing import Dict, List, Optional
@@ -117,6 +118,7 @@ class ShortTermStrategy(BaseStrategy):
         self._run_started = time.perf_counter()
         self._run_timings = {}
         self._stop_reason = None
+        self._model_notices = []
 
         # 回测模式标志（从 market_data 传入，非回测时为 False）
         is_backtest = market_data and market_data.get('backtest_mode', False)
@@ -166,13 +168,20 @@ class ShortTermStrategy(BaseStrategy):
                          'data_source_status': self._safe_data_source_status()}]
 
             try:
-                uses_liq_dev = float(self.scoring_model.get_weights('short').get('liq_dev', 0) or 0) != 0
+                liq_dev_weight = float(
+                    self.scoring_model.get_weights('short').get('liq_dev', 0) or 0)
+                uses_liq_dev = math.isfinite(liq_dev_weight) and liq_dev_weight > 0
             except (TypeError, ValueError):
-                uses_liq_dev = True
-            # No alternative weighting has been validated on the matching
-            # point-in-time data, execution, costs and independent holdout.
-            reason = (DataQualityMonitor.liq_dev_decision_time_reason() if uses_liq_dev else
-                      DataQualityMonitor.short_model_validation_reason())
+                uses_liq_dev = False
+            if uses_liq_dev:
+                notice = DataQualityMonitor.liq_dev_decision_time_notice()
+                self._model_notices.append(notice)
+                logger.warning('模型口径提示（不熔断）：%s', notice)
+                reason = DataQualityMonitor.liq_dev_decision_time_reason()
+            else:
+                # Disabling one factor is not an evidence-backed replacement
+                # model and therefore cannot be used to bypass validation.
+                reason = DataQualityMonitor.short_model_validation_reason()
             if reason:
                 self._stop_reason = reason
                 logger.warning('模型口径熔断：%s', reason)
@@ -413,6 +422,7 @@ class ShortTermStrategy(BaseStrategy):
             rec['data_source_status'] = source_status
             rec['market_data'] = {}
             rec['strategy_health'] = killswitch  # 健康度随推荐下发，供简报渲染提示
+            rec['model_notices'] = list(getattr(self, '_model_notices', []) or [])
 
         # 附加市场级数据（回测模式下跳过实时北向API）
         if not is_backtest:
@@ -761,6 +771,7 @@ class ShortTermStrategy(BaseStrategy):
                 'recommended': recs_out,
                 'data_source_status': self._safe_data_source_status(),
                 'stop_reason': getattr(self, '_stop_reason', None),
+                'model_notices': list(getattr(self, '_model_notices', []) or []),
                 'timings': {**getattr(self, '_run_timings', {}),
                             'total_seconds': round(time.perf_counter() - self._run_started, 3)
                             if hasattr(self, '_run_started') else None},

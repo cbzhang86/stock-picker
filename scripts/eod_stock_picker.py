@@ -594,6 +594,8 @@ def _short_briefing(recommendations):
     """Render the short recommendation without fetching more data."""
     first = recommendations[0]
     lines = ['短线尾盘推荐', '供人工决定是否买入，目标在下一交易日按纪律卖出。']
+    for notice in (first.get('model_notices') or []):
+        lines.append(f'模型风险提示：{notice}')
     for name, status in (first.get('data_source_status') or {}).items():
         label = status.get('label', name)
         if not status.get('available', True):
