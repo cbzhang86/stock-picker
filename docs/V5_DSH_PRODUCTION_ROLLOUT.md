@@ -79,6 +79,14 @@ Get-ChildItem 'data\run_state\v5_scheduler' -File |
 Get-Content 'data\run_state\v5_acceptance_latest.json'
 ```
 
+`v5_acceptance_latest.json` 是最近一次自动生产运行生成的快照。首次部署新版本后、下一次生产任务完成前，它可能仍显示旧版本的门禁文字。需要即时复核当前代码口径时，运行只读审计；返回码 1 表示总验收尚未通过，不等同于审计程序故障：
+
+```powershell
+python scripts/audit_v5_production_acceptance.py `
+  --start 2026-12-02 `
+  --end (Get-Date -Format 'yyyy-MM-dd')
+```
+
 当天需要检查的成功条件：
 
 - 14:25 左右出现成功股票池快照，或正式运行自行取得新鲜快照；
