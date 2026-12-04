@@ -13,7 +13,8 @@ from scripts.audit_v5_scheduler_receipts import audit_receipts
 from scripts.run_v5_production import run_production
 from scripts.run_v5_scheduler_daemon import (acceptance_snapshot_needed, daemon_tick,
                                              calendar_refresh_decision,
-                                             prewarm_decision, scheduler_decision,
+                                             kline_prewarm_decision, prewarm_decision,
+                                             scheduler_decision,
                                              write_acceptance_snapshot)
 from scripts.eod_stock_picker import _collect_reference_quotes, _persist_scheduler_snapshot
 
@@ -329,6 +330,77 @@ class ProductionRunnerTests(unittest.TestCase):
             state_path=self.root / 'prewarm.json', universe_fn=lambda *_: None,
             trading_day_fn=lambda _: None, calendar_hint_fn=lambda _: True)[0],
             'prewarm_run')
+
+    def test_kline_prewarm_runs_after_fresh_universe_and_is_rechecked(self):
+        state = self.root / 'kline-prewarm.json'
+        universe = {'snapshot_id': 'u1', 'codes': ['000001', '600000']}
+        statuses = iter([
+            {'sufficient': False, 'coverage': 0.0},
+            {'sufficient': True, 'coverage': 1.0, 'ready': 2, 'codes': 2,
+             'required_date': '2026-12-01'},
+        ])
+        job = MagicMock(return_value=0)
+        action, detail = daemon_tick(
+            datetime(2026, 12, 2, 14, 25), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            prewarm_state=self.root / 'universe-prewarm.json',
+            universe_fn=lambda *_: universe, trading_day_fn=lambda _: True,
+            kline_prewarm_state=state, kline_prewarm_fn=job,
+            kline_ready_fn=lambda *_: next(statuses),
+            now_fn=lambda: datetime(2026, 12, 2, 14, 26))
+        self.assertEqual(action, 'kline_prewarm')
+        self.assertTrue(detail['success'])
+        self.assertEqual(detail['coverage']['coverage'], 1.0)
+        job.assert_called_once()
+
+    def test_kline_prewarm_has_independent_bounded_retry(self):
+        state = self.root / 'kline-prewarm.json'
+        universe = {'snapshot_id': 'u1', 'codes': ['000001']}
+        ready = lambda *_: {'sufficient': False, 'coverage': 0.0}
+        first = kline_prewarm_decision(
+            datetime(2026, 12, 2, 14, 25), root=self.root,
+            state_path=state, universe_fn=lambda *_: universe, ready_fn=ready)
+        self.assertEqual(first, ('kline_prewarm_run', 1))
+        state.write_text(json.dumps({'date': '2026-12-02', 'attempts': 2,
+                                     'success': False,
+                                     'finished_at_beijing': '2026-12-02T14:25:00'}),
+                         encoding='utf-8')
+        self.assertEqual(kline_prewarm_decision(
+            datetime(2026, 12, 2, 14, 30), root=self.root,
+            state_path=state, universe_fn=lambda *_: universe,
+            ready_fn=ready)[0], 'kline_prewarm_attempts_exhausted')
+
+    def test_postclose_kline_prewarm_only_runs_after_briefing_success(self):
+        briefing, digest = self._briefing()
+        write_receipt(self.receipts, {
+            'version': 1, 'run_id': '50000000-0000-0000-0000-000000000001',
+            'scheduled_date': '2026-12-02', 'phase': 'finished',
+            'outcome': 'briefing_ready', 'exit_code': 0,
+            'started_at_beijing': '2026-12-02T14:50:00',
+            'finished_at_beijing': '2026-12-02T14:51:00',
+            'host_status': 'reference', 'briefing_path': str(briefing),
+            'briefing_sha256': digest,
+        })
+        universe = {'snapshot_id': 'u1', 'codes': ['000001']}
+        statuses = iter([
+            {'sufficient': False, 'coverage': 0.0,
+             'required_date': '2026-12-02'},
+            {'sufficient': True, 'coverage': 1.0, 'ready': 1, 'codes': 1,
+             'required_date': '2026-12-02'},
+        ])
+        job = MagicMock(return_value=0)
+        action, detail = daemon_tick(
+            datetime(2026, 12, 2, 15, 10), root=self.root,
+            receipts_dir=self.receipts, logs_dir=self.logs,
+            kline_prewarm_state=self.root / 'postclose.json',
+            kline_prewarm_fn=job, kline_universe_fn=lambda *_: universe,
+            kline_ready_fn=lambda *_: next(statuses),
+            trading_day_fn=lambda _: True,
+            now_fn=lambda: datetime(2026, 12, 2, 15, 11))
+        self.assertEqual(action, 'kline_prewarm')
+        self.assertTrue(detail['success'])
+        self.assertEqual(detail['date'], '2026-12-02')
+        job.assert_called_once()
 
     def test_daemon_writes_post_run_acceptance_snapshot(self):
         path = self.root / 'acceptance.json'

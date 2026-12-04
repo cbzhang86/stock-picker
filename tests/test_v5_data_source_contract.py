@@ -85,6 +85,14 @@ class DataSourceContractTests(unittest.TestCase):
         result.data = [['one']]
         self.assertEqual(read_complete_rows(result), [['one']])
 
+    def test_baostock_explicit_full_market_single_page_is_consumed(self):
+        from baostock.data.resultset import ResultData
+        result = ResultData()
+        result.error_code = '0'
+        result.data = [['one']] * 501
+        result.per_page_count = '20000'
+        self.assertEqual(len(read_complete_rows(result)), 501)
+
     def test_daily_bars_use_explicit_frequency(self):
         engine = DataEngine.__new__(DataEngine)
         client = Mock()
@@ -179,6 +187,37 @@ class DataSourceContractTests(unittest.TestCase):
                 out = engine.get_kline('600000', '2026-10-01', '2026-11-10', require_provenance=True)
             engine._fetch_kline_mootdx.assert_not_called()
             self.assertEqual(out.attrs['v5_provenance']['source'], 'eastmoney')
+
+    def test_cache_only_reuses_baostock_and_never_calls_provider(self):
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime
+        from core.v5_kline_cache import append_snapshot
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / 'v5.db')
+            raw = pd.DataFrame({'date': pd.bdate_range(end='2026-11-09', periods=30),
+                                'open': 10, 'high': 11, 'low': 9, 'close': 10,
+                                'volume': 100, 'amount': 1000})
+            append_snapshot(path, '600000', raw, source='baostock',
+                            retrieved_at=datetime(2026, 11, 10, 9),
+                            required_date=date(2026, 11, 9))
+            engine = DataEngine.__new__(DataEngine)
+            engine._v5_kline_cache_path = path
+            engine._required_kline_date = Mock(return_value=date(2026, 11, 9))
+            engine._fetch_kline_eastmoney_raw = Mock()
+            engine._fetch_kline_mootdx = Mock()
+            engine._fetch_kline_sina = Mock()
+            engine._fetch_kline_baostock = Mock()
+            engine._calc_kline_indicators = lambda frame: frame
+            with patch('core.trading_calendar.beijing_now',
+                       return_value=datetime(2026, 11, 10, 14, 50)):
+                out = engine.get_kline('600000', '2026-09-01', '2026-11-10',
+                                       require_provenance=True, cache_only=True)
+            self.assertEqual(out.attrs['v5_provenance']['source'], 'baostock')
+            engine._fetch_kline_eastmoney_raw.assert_not_called()
+            engine._fetch_kline_mootdx.assert_not_called()
+            engine._fetch_kline_sina.assert_not_called()
+            engine._fetch_kline_baostock.assert_not_called()
 
     def test_source_cannot_return_or_cache_incomplete_bar(self):
         engine = DataEngine.__new__(DataEngine)

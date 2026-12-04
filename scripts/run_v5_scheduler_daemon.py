@@ -31,6 +31,7 @@ HEARTBEAT = ROOT / 'data' / 'run_state' / 'v5_scheduler_daemon.json'
 ACCEPTANCE = ROOT / 'data' / 'run_state' / 'v5_acceptance_latest.json'
 MODEL_EVIDENCE = ROOT / 'data' / 'run_state' / 'v5_model_release_evidence.json'
 PREWARM_STATE = ROOT / 'data' / 'run_state' / 'v5_universe_prewarm.json'
+KLINE_PREWARM_STATE = ROOT / 'data' / 'run_state' / 'v5_kline_prewarm.json'
 CALENDAR_REFRESH_STATE = ROOT / 'data' / 'run_state' / 'v5_calendar_refresh.json'
 MAX_ATTEMPTS_PER_DAY = 3
 RETRY_SECONDS = 120
@@ -41,6 +42,9 @@ MAX_CALENDAR_REFRESH_ATTEMPTS = 2
 PREWARM_START = time(14, 25)
 PREWARM_END = time(14, 45)
 MAX_PREWARM_ATTEMPTS = 2
+KLINE_PREWARM_TIMEOUT_SECONDS = 900
+POSTCLOSE_PREWARM_START = time(15, 10)
+POSTCLOSE_PREWARM_END = time(16, 0)
 ACCEPTANCE_TRADING_DAYS = 5
 
 
@@ -91,6 +95,43 @@ def _load_prewarm_state(path, day):
 def _fresh_universe(root, now):
     from core.v5_universe_cache import read_universe
     return read_universe(Path(root) / 'data' / 'cache' / 'universe_v5.db', as_of=now)
+
+
+def _kline_universe(root, now):
+    """Reuse the same-day observed universe for a bounded post-close update."""
+    from core.v5_universe_cache import read_universe
+    return read_universe(Path(root) / 'data' / 'cache' / 'universe_v5.db',
+                         as_of=now, max_age_seconds=2 * 60 * 60)
+
+
+def _kline_required_date(now):
+    from core.trading_calendar import (is_trading_day_readonly,
+                                       last_trading_day_readonly)
+    if now.time() >= time(15):
+        state = is_trading_day_readonly(now.date())
+        return now.date() if state is True else None
+    return last_trading_day_readonly(now.date() - timedelta(days=1))
+
+
+def _kline_cache_status(root, now, universe):
+    """Return measured BaoStock cache coverage for the latest completed day."""
+    from core.v5_kline_cache import read_snapshots
+    from scripts.prewarm_v5_kline import factor_history_ready
+    required = _kline_required_date(now)
+    codes = tuple(universe.get('codes') or ()) if universe else ()
+    if required is None or not codes:
+        return {'sufficient': False, 'required_date': None, 'codes': len(codes),
+                'ready': 0, 'coverage': 0.0}
+    frames = read_snapshots(
+        Path(root) / 'data' / 'cache' / 'v5_kline_cache.db', as_of=now,
+        required_date=required, start_date=(required - timedelta(days=220)).isoformat(),
+        source='baostock')
+    ready = sum(factor_history_ready(frames.get(str(code).zfill(6)), 'baostock')
+                for code in codes)
+    coverage = ready / len(codes)
+    return {'sufficient': coverage >= 0.80,
+            'required_date': required.isoformat(), 'codes': len(codes),
+            'ready': ready, 'coverage': coverage}
 
 
 def _load_calendar_refresh_state(path, day):
@@ -197,6 +238,44 @@ def prewarm_decision(now, *, root=ROOT, state_path=PREWARM_STATE,
     return 'prewarm_run', attempts + 1
 
 
+def kline_prewarm_decision(now, *, root=ROOT, state_path=KLINE_PREWARM_STATE,
+                           universe_fn=_kline_universe,
+                           ready_fn=_kline_cache_status):
+    """Return one bounded full-market daily-bar prewarm action."""
+    in_pretail = PREWARM_START <= now.time() < PREWARM_END
+    in_postclose = POSTCLOSE_PREWARM_START <= now.time() < POSTCLOSE_PREWARM_END
+    if not (in_pretail or in_postclose):
+        return None, None
+    try:
+        universe = universe_fn(root, now)
+        if not universe:
+            return 'kline_prewarm_waiting_universe', None
+        status = ready_fn(root, now, universe)
+        if not isinstance(status, dict):
+            raise ValueError('日线预热覆盖状态无效')
+        if status.get('sufficient'):
+            return 'kline_prewarm_complete', status
+        required_raw = status.get('required_date') or now.date().isoformat()
+        required_day = datetime.fromisoformat(required_raw).date()
+        saved = _load_prewarm_state(state_path, required_day)
+    except Exception as exc:
+        return 'kline_prewarm_state_error', str(exc)
+    if saved.get('success'):
+        return 'kline_prewarm_state_error', '预热状态声称成功但日线覆盖不足'
+    attempts = saved['attempts']
+    if attempts >= MAX_PREWARM_ATTEMPTS:
+        return 'kline_prewarm_attempts_exhausted', attempts
+    finished = saved.get('finished_at_beijing')
+    if finished:
+        try:
+            elapsed = (now - datetime.fromisoformat(finished)).total_seconds()
+        except (TypeError, ValueError):
+            return 'kline_prewarm_state_error', '日线预热完成时间无效'
+        if elapsed < RETRY_SECONDS:
+            return 'kline_prewarm_retry_wait', max(0, int(RETRY_SECONDS - elapsed))
+    return 'kline_prewarm_run', attempts + 1
+
+
 def scheduler_decision(now, receipts_dir=RECEIPTS):
     """Return (action, detail) for one daemon tick without changing state."""
     if now.time() < time(14, 50):
@@ -227,6 +306,9 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
 def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                 run_fn=run_production, prewarm_state=PREWARM_STATE,
                 prewarm_fn=None, universe_fn=_fresh_universe, trading_day_fn=None,
+                kline_prewarm_state=KLINE_PREWARM_STATE,
+                kline_prewarm_fn=None, kline_universe_fn=None,
+                kline_ready_fn=_kline_cache_status,
                 calendar_hint_fn=None, calendar_refresh_state=CALENDAR_REFRESH_STATE,
                 calendar_refresh_fn=None, now_fn=_now):
     now = now or now_fn()
@@ -271,8 +353,49 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                  'reason': reason if code == 0 else f'prewarm_exit_{code}'}
         _atomic_json(prewarm_state, saved)
         return 'prewarm', saved
-    if prewarm_action is not None:
+    if prewarm_action not in (None, 'prewarm_complete'):
         return prewarm_action, prewarm_detail
+    in_pretail = PREWARM_START <= now.time() < PREWARM_END
+    in_postclose = POSTCLOSE_PREWARM_START <= now.time() < POSTCLOSE_PREWARM_END
+    postclose_allowed = False
+    if in_postclose:
+        try:
+            postclose_allowed = successful_receipt(receipts_dir, now.date()) is not None
+        except ValueError:
+            postclose_allowed = False
+    if (prewarm_action == 'prewarm_complete' and in_pretail) or postclose_allowed:
+        selected_universe_fn = (kline_universe_fn or
+                                (universe_fn if in_pretail else _kline_universe))
+        kline_action, kline_detail = kline_prewarm_decision(
+            now, root=root, state_path=kline_prewarm_state,
+            universe_fn=selected_universe_fn, ready_fn=kline_ready_fn)
+        if kline_action == 'kline_prewarm_run':
+            if kline_prewarm_fn is None:
+                from scripts.v5_shadow_job import run_job
+                kline_prewarm_fn = lambda: run_job(
+                    'kline', root=root,
+                    timeout_seconds=KLINE_PREWARM_TIMEOUT_SECONDS)
+            code = kline_prewarm_fn()
+            checked = now_fn()
+            try:
+                universe = selected_universe_fn(root, checked)
+                status = kline_ready_fn(root, checked, universe)
+            except Exception as exc:
+                status, reason = None, str(exc)
+            else:
+                reason = None if status and status.get('sufficient') else (
+                    '预热结束后日线成交额历史覆盖仍不足80%')
+            success = bool(code == 0 and status and status.get('sufficient'))
+            required_date = (status or {}).get('required_date') or now.date().isoformat()
+            saved = {'version': 1, 'date': required_date,
+                     'attempts': kline_detail, 'success': success,
+                     'finished_at_beijing': checked.isoformat(),
+                     'exit_code': code, 'coverage': status,
+                     'reason': reason if code == 0 else f'kline_prewarm_exit_{code}'}
+            _atomic_json(kline_prewarm_state, saved)
+            return 'kline_prewarm', saved
+        if kline_action is not None:
+            return kline_action, kline_detail
     action, detail = scheduler_decision(now, receipts_dir)
     if action == 'run':
         code, receipt = run_fn(root=root, receipts_dir=receipts_dir, logs_dir=logs_dir,

@@ -1450,7 +1450,12 @@ class ShortTermStrategy(BaseStrategy):
                     bt_start = (datetime.strptime(backtest_date, '%Y-%m-%d') - timedelta(days=120)).strftime('%Y-%m-%d')
                     kline = self.data_engine.get_kline(code, start_date=bt_start, end_date=bt_end)
                 else:
-                    kline = self.data_engine.get_kline(code, require_provenance=True)
+                    # The tail-session path must not launch hundreds of serial
+                    # provider requests after 14:50.  Its source-labelled
+                    # history is prepared before the decision window; a miss
+                    # remains missing and is handled by the coverage gate.
+                    kline = self.data_engine.get_kline(
+                        code, require_provenance=True, cache_only=True)
                 if kline is not None and not kline.empty and len(kline) >= 20:
                     close = kline['close']
                     high = kline.get('high', close)

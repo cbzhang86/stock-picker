@@ -177,7 +177,7 @@ class DataEngine:
             os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'kline_cache.db'
         )
         self._v5_kline_cache_path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'kline_verified_v5.db'
+            os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'v5_kline_cache.db'
         )
         if initialize_legacy:
             self._init_kline_cache()
@@ -1288,7 +1288,8 @@ class DataEngine:
 
     def get_kline(self, code: str, start_date: str = None,
                   end_date: str = None, adjust: str = 'none',
-                  require_provenance: bool = False) -> pd.DataFrame:
+                  require_provenance: bool = False,
+                  cache_only: bool = False) -> pd.DataFrame:
         """
         个股历史K线（含本地缓存）
 
@@ -1320,6 +1321,8 @@ class DataEngine:
             end_date = datetime.now().strftime('%Y-%m-%d')
 
         # 复权路径：qfq/hfq 绕开 raw 缓存，直接 baostock（mootdx/新浪无复权参数）
+        if cache_only and not require_provenance:
+            raise ValueError('cache_only 仅用于带来源的正式日线')
         if adjust in ('qfq', 'hfq'):
             if require_provenance:
                 raise ValueError('正式路径仅接受可核验的不复权行情')
@@ -1366,11 +1369,13 @@ class DataEngine:
             snapshot_id = append_snapshot(self._v5_kline_cache_path, code, frame,
                                           source=source, retrieved_at=observed,
                                           required_date=required)
+            from core.v5_kline_cache import SOURCE_UNITS
+            volume_unit, amount_unit = SOURCE_UNITS.get(
+                source, ('source_native_unknown', 'source_native_unknown'))
             frame.attrs['v5_provenance'] = {'source': source,
                 'retrieved_at': observed.isoformat(), 'adjustment': 'none',
                 'required_date': required.isoformat(), 'snapshot_id': snapshot_id,
-                'volume_unit': 'lots_100_shares' if source == 'eastmoney' else 'source_native_unknown',
-                'amount_unit': 'CNY' if source == 'eastmoney' else 'source_native_unknown'}
+                'volume_unit': volume_unit, 'amount_unit': amount_unit}
             return frame
 
         def bounded(frame):
@@ -1383,13 +1388,19 @@ class DataEngine:
         if require_provenance:
             from core.trading_calendar import beijing_now
             from core.v5_kline_cache import read_snapshot
-            try:
-                v5_cached = read_snapshot(self._v5_kline_cache_path, code, as_of=beijing_now(),
-                                          required_date=required, start_date=start_date, source='eastmoney')
-                if verified(v5_cached) and len(v5_cached) >= 20:
-                    return self._calc_kline_indicators(v5_cached)
-            except (OSError, ValueError, sqlite3.Error) as e:
-                logger.warning('V5 日线快照读取失败 %s: %s', code, e)
+            for cache_source in ('baostock', 'eastmoney'):
+                try:
+                    v5_cached = read_snapshot(
+                        self._v5_kline_cache_path, code, as_of=beijing_now(),
+                        required_date=required, start_date=start_date,
+                        source=cache_source)
+                    if verified(v5_cached) and len(v5_cached) >= 20:
+                        return self._calc_kline_indicators(v5_cached)
+                except (OSError, ValueError, sqlite3.Error) as e:
+                    logger.warning('V5 日线快照读取失败 %s/%s: %s', code,
+                                   cache_source, e)
+            if cache_only:
+                return pd.DataFrame()
 
         # 1. 先读缓存
         # 注意：检测"整体连续性"需往前多拉一段（缺口可能落在窗口起点附近/之外）。

@@ -16,10 +16,15 @@ sys.path.insert(0, str(ROOT))
 def run_job(kind, *, root=ROOT, timeout_seconds=180):
     from core.trading_calendar import beijing_now
     from scripts.daily_job import job_lock
-    if kind not in ('universe', 'quotes') or timeout_seconds <= 0:
+    if kind not in ('universe', 'kline', 'quotes') or timeout_seconds <= 0:
         raise ValueError('影子任务类型或超时无效')
     root = Path(root)
-    script = root / 'scripts' / ('prewarm_v5_universe.py' if kind == 'universe' else 'collect_intraday_quotes.py')
+    scripts = {
+        'universe': 'prewarm_v5_universe.py',
+        'kline': 'prewarm_v5_kline.py',
+        'quotes': 'collect_intraday_quotes.py',
+    }
+    script = root / 'scripts' / scripts[kind]
     if not script.is_file():
         raise FileNotFoundError(script)
     cache_dir, log_dir = root / 'data' / 'cache', root / 'data' / 'logs'
@@ -47,7 +52,7 @@ def run_job(kind, *, root=ROOT, timeout_seconds=180):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=['universe', 'quotes'])
+    parser.add_argument('kind', choices=['universe', 'kline', 'quotes'])
     args = parser.parse_args()
     return run_job(args.kind)
 

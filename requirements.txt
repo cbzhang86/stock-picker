@@ -18,5 +18,5 @@ asharehub>=0.6.0,<1.0        # 北向资金持仓数据（需免费 API Key：ht
 scipy>=1.10.0,<2.0           # IC/统计检验（oos_validator、因子分析脚本）
 
 # ---- 可选依赖（均函数内懒加载：缺失只影响对应功能，不阻断主流程）----
-baostock>=0.8.8,<1.0         # 仅前复权回退路径（core/data_engine.py adjust='qfq'）
+baostock>=0.9.4,<1.0         # 全市场日线预热接口 + 前复权回退路径
 matplotlib>=3.7,<4.0         # 仅 scripts/mc_bootstrap.py 图表输出
