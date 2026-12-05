@@ -7,10 +7,33 @@ from pathlib import Path
 
 from core.exchange_status_v5 import exchange_exclusions_as_of
 from core.pit_universe import status_coverage_as_of
-from core.pit_universe_store import append_status, eligible_universe_as_of, known_status_as_of
+from core.pit_universe_store import (append_observed_statuses, append_status,
+                                     eligible_universe_as_of, known_status_as_of)
 
 
 class UniverseStoreTests(unittest.TestCase):
+    def test_complete_observation_preserves_names_and_does_not_invent_effective_dates(self):
+        observed = datetime(2026, 12, 4, 14, 28)
+        rows = [
+            {'code': '600000', 'name': '浦发银行', 'listed': True, 'st': False,
+             'suspended': None, 'delisting': False},
+            {'code': '600001', 'name': '*ST示例', 'listed': True, 'st': True,
+             'suspended': None, 'delisting': False},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'status.db'
+            snapshot = append_observed_statuses(
+                path, rows, observed_at=observed, source='fixture')
+            frame = known_status_as_of(path, observed)
+            self.assertEqual(set(frame['raw_name']), {'浦发银行', '*ST示例'})
+            self.assertEqual(set(frame['snapshot_id']), {snapshot})
+            self.assertEqual(set(frame['effective_at']), {observed.isoformat()})
+            self.assertEqual(eligible_universe_as_of(path, observed)['code'].tolist(),
+                             ['600000'])
+            with self.assertRaises(sqlite3.IntegrityError):
+                append_observed_statuses(path, rows, observed_at=observed,
+                                         source='fixture')
+
     def test_exchange_exclusion_overlays_provider_until_clear_is_effective_and_public(self):
         decision = datetime(2026, 6, 2, 14, 50)
         start = {'code': 'sh.688287', 'restriction': 'st', 'active': True, 'effective_date': '2026-06-02',

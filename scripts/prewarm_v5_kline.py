@@ -48,17 +48,26 @@ def factor_history_ready(bars, source):
         [{'kline_df': candidate}]) is None
 
 
-def fetch_current_codes(engine):
+def fetch_current_roster(engine):
     import akshare as ak
     listed = ak.stock_info_a_code_name()
-    codes = []
+    roster = []
     for row in listed.to_dict('records'):
         code = str(row.get('code', '')).zfill(6)
-        name = str(row.get('code_name', ''))
-        if ('ST' not in name and '退' not in name and
-                code.startswith(engine.SH_PREFIXES + engine.SZ_PREFIXES)):
-            codes.append(code)
-    return codes
+        name = str(row.get('code_name', '')).strip()
+        if code.startswith(engine.SH_PREFIXES + engine.SZ_PREFIXES) and name:
+            upper = name.upper()
+            roster.append({'code': code, 'name': name, 'listed': True,
+                           'st': 'ST' in upper, 'suspended': None,
+                           'delisting': '退' in name})
+    if not roster or len({row['code'] for row in roster}) != len(roster):
+        raise ValueError('当前股票名册为空或证券重复')
+    return roster
+
+
+def fetch_current_codes(engine):
+    return [row['code'] for row in fetch_current_roster(engine)
+            if not row['st'] and not row['delisting']]
 
 
 def prewarm(codes, fetch_one, now, workers=4):

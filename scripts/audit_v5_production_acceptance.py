@@ -183,6 +183,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 model_evidence_path=None, shadow_db=None, trading_day_fn=None,
                                 shadow_start=None, model_shadow_db=None,
                                  manual_ledger_db=None, manual_ledger_id=None,
+                                universe_db=None, universe_status_db=None,
                                 model_gate_reasons=None):
     if not 0 < min_fresh_coverage <= 1 or max_age_seconds <= 0:
         raise ValueError('快照覆盖率或时效阈值无效')
@@ -239,6 +240,13 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
         model_challenger_maturity['end'] = end.isoformat()
     manual_execution_maturity = _manual_execution_maturity(
         manual_ledger_db, manual_ledger_id, trading_day_fn)
+    pit_coverage = None
+    if universe_db is not None and universe_status_db is not None:
+        from core.pit_coverage_audit_v5 import audit_pit_coverage
+        pit_coverage = audit_pit_coverage(
+            universe_db, universe_status_db,
+            as_of=datetime.combine(end, time(14, 50)), expected_sessions=days,
+            min_history_sessions=minimum_oos_days)
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:
@@ -257,6 +265,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             'shadow_maturity': shadow_maturity,
             'model_challenger_maturity': model_challenger_maturity,
             'manual_execution_maturity': manual_execution_maturity,
+            'pit_universe_coverage': pit_coverage,
             'model_gate_reasons': list(model_gate_reasons),
             'model_evidence_reasons': evidence_reasons,
             'model_evidence_summary': evidence,
@@ -281,6 +290,10 @@ def main():
                         default=ROOT / 'data' / 'run_state' / 'v5_manual_trade_ledger.db')
     parser.add_argument('--manual-ledger-id',
                         help='可选：把指定人工成交账本的成熟度加入只读验收输出')
+    parser.add_argument('--universe-db', type=Path,
+                        default=ROOT / 'data' / 'cache' / 'universe_v5.db')
+    parser.add_argument('--universe-status-db', type=Path,
+                        default=ROOT / 'data' / 'cache' / 'universe_status_v5.db')
     parser.add_argument('--minimum-trading-days', type=int, default=5)
     parser.add_argument('--minimum-oos-days', type=int, default=60)
     parser.add_argument('--min-fresh-coverage', type=float, default=0.98)
@@ -294,7 +307,8 @@ def main():
         max_age_seconds=args.max_age_seconds,
         model_evidence_path=args.model_evidence,
         shadow_db=args.shadow_db, model_shadow_db=args.model_shadow_db,
-        manual_ledger_db=args.manual_ledger_db, manual_ledger_id=args.manual_ledger_id)
+        manual_ledger_db=args.manual_ledger_db, manual_ledger_id=args.manual_ledger_id,
+        universe_db=args.universe_db, universe_status_db=args.universe_status_db)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['production_ready'] else 1
 

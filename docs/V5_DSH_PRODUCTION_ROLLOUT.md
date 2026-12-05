@@ -82,6 +82,9 @@ Get-ChildItem 'data\run_state\v5_scheduler' -File |
 # 查看自动验收；production_ready=false 不妨碍查看正式候选，但禁止宣称模型已验收
 Get-Content 'data\run_state\v5_acceptance_latest.json'
 
+# 查看股票池／ST／退市名称状态的前向 PIT 覆盖；缺失历史不会回填
+python scripts\audit_v5_pit_coverage.py
+
 # 下一次合格 14:50 运行后应出现独立模型影子库；它只留研究证据，不改变生产评分
 Get-Item 'data\cache\model_shadow_v5.db' -ErrorAction SilentlyContinue
 
@@ -231,7 +234,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 | G 模型 14:50 同口径证据 | 本次只取消硬熔断，证据缺口仍存在 | 将当日成交额定义冻结为明确的截至时点特征，用真实前向样本与不含该因子的基准配对比较 |
 | 实际成交和滑点 | 当前主要是报价与研究回放 | DSH／用户记录实际委托、成交、未成交、费用和退出；与统一账本逐笔对账 |
 | 实际券商成本 | 账本可重放声明费率，但尚未核对用户账户 | 提供券商费率单并冻结版本；避免与交易所费用重复计提 |
-| 历史股票池／ST／退市完整性 | 有 PIT 存储和部分来源核验，历史覆盖仍不完整 | 按日期冻结交易所名单与状态，记录获取时间；缺失日期保持未知 |
+| 历史股票池／ST／退市完整性 | 12 月 3–4 日旧快照只保存过滤后的代码；新的原始状态快照尚待首个交易日采集 | 守护进程按日同时冻结完整当前名册、原始名称及 ST／退市名称状态；用 `audit_v5_pit_coverage.py` 量化，缺失日期保持未知 |
 | 模型横向比较 | 已有等权、线性、Meta-Labeling 和市场状态研究组件，真实样本不足 | 在同一数据、成本、执行和时间切分下比较；保留全部试验，不只展示赢家 |
 | 免费日线源稳定性 | 2026-12-04 一次性引导已成功，但全市场单日接口曾超过 300 秒，逐股通道也出现连接退化 | 盘后优先增量、尾盘前有限补救；持续审计覆盖率和耗时，失败只降为参考简报，不使用代理成交额 |
 | 分年度／分状态稳健性 | 工具和审阅契约已建立，真实前向窗口不足 | 60 日只是最低门槛；继续滚动积累并做分状态置信区间和回撤审查 |
@@ -255,3 +258,21 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 统一验收 JSON 的 `model_challenger_maturity` 会自动列出冻结 G、三组 G 消融和 ElasticNet 的 cohort 数、成熟 cohort、胜率、Profit Factor、日收益代理、回撤代理及相对 G 的配对区块 Bootstrap。该字段使用入场卖一与 T+1 同时点买一，只是偏保守的报价侧比较；它明确保持 `execution_verified=false`、`costs_applied=false`，不能代替人工成交账本和券商费用。
 
 同一字段还包含冻结的成本敏感性，而不是只看毛收益。三个预注册情景均假设每只证券按 10,000 元报价名义金额，佣金率 0.03%、单边最低 5 元、过户费率 0.001%、卖出印花税率 0.05%，并分别增加每边 0、5、10 个基点的不利滑点。输出保存完整情景和规范 SHA-256；达到 20 个对齐日后，每个情景单独将挑战者与冻结 G 做配对区块 Bootstrap。以上费率只是统一比较用的零售账户假设，不代表用户券商真实费率，也未处理盘口数量、排队或部分成交，所以 `cost_sensitivity_applied=true` 不会把 `costs_applied` 或 `execution_verified` 改成真。真实净收益仍以 4.4 节人工成交账本为准。
+
+## 10. 股票池与风险名称状态的前向 PIT 采集
+
+原 `universe_v5.db` 只保存已经按当前名称过滤后的代码，不能回答“哪些 ST／退市名称证券在当时被排除”。从本版本起，14:25 股票池预热先把 AkShare 当前名册中沪深候选范围的代码、原始名称、`listed`、名称推导的 `st` 与 `delisting` 追加到独立 `data/cache/universe_status_v5.db`，再把过滤后的可选代码写入原股票池库。两库使用相同来源和同一采集时点；状态库不覆盖旧行。
+
+这里的 `effective_at` 与 `available_at` 均等于真实观察时间，只说明该时刻已看到此状态，不反推风险警示何时首次生效，也不把名册缺席解释为已经退市。`suspended` 保持未知，正式执行资格仍由当次新鲜行情、交易状态与既有质量门禁判断。
+
+只读审计命令：
+
+```powershell
+python scripts\audit_v5_pit_coverage.py
+
+# 审核指定区间是否逐交易日具备成对快照；默认至少要求 60 个交易日
+python scripts\audit_v5_pit_coverage.py `
+  --start 2026-12-07 --end 2027-03-31
+```
+
+`forward_selection_ready` 只表示审计时点存在同日、同源、同采集时点且未过期的股票池与状态快照，并且由原始状态重算的可选代码集合完全一致。`historical_research_ready` 还要求独立只读交易日历给出的全部预期交易日均有有效成对快照，且不少于 60 日。统一生产验收会展示 `pit_universe_coverage`，但历史 PIT 成熟度暂不替代当次盘中快照门禁，也不会单独开启 `production_ready`。

@@ -1,15 +1,35 @@
 import unittest
 import tempfile
+import types
+import sys
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 from scripts.prewarm_v5_kline import (_parse_bulk_rows, _parse_code_rows,
-                                      factor_history_ready, prewarm,
+                                      factor_history_ready, fetch_current_codes,
+                                      fetch_current_roster, prewarm,
                                       warm_bulk_cache)
 import pandas as pd
 
 
 class PrewarmTests(unittest.TestCase):
+    def test_current_roster_preserves_excluded_names_before_filtering(self):
+        listed = pd.DataFrame([
+            {'code': '600000', 'code_name': '浦发银行'},
+            {'code': '600001', 'code_name': '*ST示例'},
+            {'code': '600002', 'code_name': '退市示例'},
+            {'code': '830001', 'code_name': '北交示例'},
+        ])
+        engine = types.SimpleNamespace(SH_PREFIXES=('600',), SZ_PREFIXES=('000', '300'))
+        module = types.SimpleNamespace(stock_info_a_code_name=lambda: listed)
+        with patch.dict(sys.modules, {'akshare': module}):
+            roster = fetch_current_roster(engine)
+        self.assertEqual([row['code'] for row in roster], ['600000', '600001', '600002'])
+        self.assertEqual([row['st'] for row in roster], [False, True, False])
+        self.assertEqual([row['delisting'] for row in roster], [False, False, True])
+        with patch.dict(sys.modules, {'akshare': module}):
+            self.assertEqual(fetch_current_codes(engine), ['600000'])
+
     def test_ready_requires_actual_complete_turnover(self):
         bars = pd.DataFrame({'amount': [1000.0] * 30})
         self.assertTrue(factor_history_ready(bars, 'eastmoney'))

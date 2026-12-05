@@ -20,9 +20,12 @@ class UniverseCacheTests(unittest.TestCase):
                  patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
                  patch('core.data_engine.DataEngine', return_value=Mock()), \
                  patch('core.data_engine.close_thread_conns'), \
-                 patch('scripts.prewarm_v5_kline.fetch_current_codes', return_value=['600000']):
+                 patch('scripts.prewarm_v5_kline.fetch_current_roster', return_value=[
+                     {'code': '600000', 'name': '浦发银行', 'listed': True, 'st': False,
+                      'suspended': None, 'delisting': False}]):
                 prewarm_v5_universe.main()
             self.assertTrue((Path(d) / 'data' / 'cache' / 'universe_v5.db').is_file())
+            self.assertTrue((Path(d) / 'data' / 'cache' / 'universe_status_v5.db').is_file())
 
     def test_prewarm_records_observation_after_fetch(self):
         from scripts import prewarm_v5_universe
@@ -30,12 +33,16 @@ class UniverseCacheTests(unittest.TestCase):
         after = before + timedelta(minutes=1)
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / 'universe.db')
-            with patch('sys.argv', ['prewarm_v5_universe.py', '--db', path]), \
+            status_path = str(Path(d) / 'status.db')
+            with patch('sys.argv', ['prewarm_v5_universe.py', '--db', path,
+                                    '--status-db', status_path]), \
                  patch('core.trading_calendar.beijing_now', side_effect=[before, after]), \
                  patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
                  patch('core.data_engine.DataEngine', return_value=Mock()), \
                  patch('core.data_engine.close_thread_conns'), \
-                 patch('scripts.prewarm_v5_kline.fetch_current_codes', return_value=['600000']):
+                 patch('scripts.prewarm_v5_kline.fetch_current_roster', return_value=[
+                     {'code': '600000', 'name': '浦发银行', 'listed': True, 'st': False,
+                      'suspended': None, 'delisting': False}]):
                 prewarm_v5_universe.main()
             self.assertIsNone(read_universe(path, as_of=before))
             self.assertEqual(read_universe(path, as_of=after)['codes'], ['600000'])
