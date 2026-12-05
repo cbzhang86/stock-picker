@@ -151,11 +151,36 @@ def _model_shadow_maturity(intraday_db, model_shadow_db, start, end, trading_day
                        '部分成交或费用，不参与 production_ready。')}
 
 
+def _manual_execution_maturity(manual_ledger_db, manual_ledger_id, trading_day_fn):
+    """Expose observed manual trades without using selected trades as a model gate."""
+    if manual_ledger_id is None:
+        return {'status': 'not_configured', 'ledger_id': None,
+                'notice': '人工成交账本未指定；不影响推荐服务运行。'}
+    if manual_ledger_db is None:
+        return {'status': 'unavailable', 'ledger_id': manual_ledger_id,
+                'reason': '未指定人工成交账本数据库',
+                'notice': '人工成交证据不可用；不把缺失成交推断为未成交或零收益。'}
+    try:
+        from core.manual_execution_ledger_v5 import audit_manual_ledger
+        result = audit_manual_ledger(manual_ledger_db, manual_ledger_id, trading_day_fn)
+        result = json.loads(json.dumps(
+            result, ensure_ascii=False,
+            default=lambda value: value.isoformat() if isinstance(value, (date, datetime)) else str(value)))
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        return {'status': 'unavailable', 'ledger_id': manual_ledger_id,
+                'reason': str(exc),
+                'notice': '人工成交证据不可用；不把缺失成交推断为未成交或零收益。'}
+    return {'status': 'available', **result,
+            'notice': ('实际人工选择后的成交可用于账户净收益复核，但存在人工选择效应，'
+                       '不单独参与 model_ready 或 production_ready。')}
+
+
 def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
                                 minimum_trading_days=5, minimum_oos_days=60,
                                 min_fresh_coverage=0.98, max_age_seconds=120,
                                 model_evidence_path=None, shadow_db=None, trading_day_fn=None,
                                 shadow_start=None, model_shadow_db=None,
+                                 manual_ledger_db=None, manual_ledger_id=None,
                                 model_gate_reasons=None):
     if not 0 < min_fresh_coverage <= 1 or max_age_seconds <= 0:
         raise ValueError('快照覆盖率或时效阈值无效')
@@ -210,6 +235,8 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             intraday_db, model_shadow_db, model_shadow_start, end, trading_day_fn)
         model_challenger_maturity['start'] = model_shadow_start.isoformat()
         model_challenger_maturity['end'] = end.isoformat()
+    manual_execution_maturity = _manual_execution_maturity(
+        manual_ledger_db, manual_ledger_id, trading_day_fn)
     evidence_ready, evidence_reasons, evidence = _model_evidence(
         model_evidence_path, minimum_oos_days=minimum_oos_days)
     if model_gate_reasons is None:
@@ -227,6 +254,7 @@ def audit_production_acceptance(receipts_dir, intraday_db, start, end, *,
             'shadow_research_days': shadow_days,
             'shadow_maturity': shadow_maturity,
             'model_challenger_maturity': model_challenger_maturity,
+            'manual_execution_maturity': manual_execution_maturity,
             'model_gate_reasons': list(model_gate_reasons),
             'model_evidence_reasons': evidence_reasons,
             'model_evidence_summary': evidence,
@@ -247,6 +275,10 @@ def main():
                         default=ROOT / 'data' / 'cache' / 'tail_shadow_v5.db')
     parser.add_argument('--model-shadow-db', type=Path,
                         default=ROOT / 'data' / 'cache' / 'model_shadow_v5.db')
+    parser.add_argument('--manual-ledger-db', type=Path,
+                        default=ROOT / 'data' / 'run_state' / 'v5_manual_trade_ledger.db')
+    parser.add_argument('--manual-ledger-id',
+                        help='可选：把指定人工成交账本的成熟度加入只读验收输出')
     parser.add_argument('--minimum-trading-days', type=int, default=5)
     parser.add_argument('--minimum-oos-days', type=int, default=60)
     parser.add_argument('--min-fresh-coverage', type=float, default=0.98)
@@ -259,7 +291,8 @@ def main():
         min_fresh_coverage=args.min_fresh_coverage,
         max_age_seconds=args.max_age_seconds,
         model_evidence_path=args.model_evidence,
-        shadow_db=args.shadow_db, model_shadow_db=args.model_shadow_db)
+        shadow_db=args.shadow_db, model_shadow_db=args.model_shadow_db,
+        manual_ledger_db=args.manual_ledger_db, manual_ledger_id=args.manual_ledger_id)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['production_ready'] else 1
 

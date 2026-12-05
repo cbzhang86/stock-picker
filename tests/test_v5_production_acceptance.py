@@ -10,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 from core.scheduler_receipts_v5 import write_receipt
+from core.manual_execution_ledger_v5 import initialize_manual_ledger
 from scripts.audit_v5_production_acceptance import audit_production_acceptance
 from scripts.collect_intraday_quotes import store_snapshot
 
@@ -228,6 +229,20 @@ class ProductionAcceptanceTests(unittest.TestCase):
             minimum_trading_days=1, trading_day_fn=lambda _: True,
             model_evidence_path=self._evidence(), model_gate_reasons=[])
         self.assertFalse(report['formal_data_ready'])
+
+    def test_manual_execution_maturity_is_visible_but_not_a_release_gate(self):
+        self._day()
+        manual = self.root / 'manual.db'
+        initialize_manual_ledger(manual, 'actual', '10000', '2026-12-02T09:00:00')
+        report = audit_production_acceptance(
+            self.receipts, self.snapshots, date(2026, 12, 2), date(2026, 12, 2),
+            minimum_trading_days=1, trading_day_fn=lambda _: True,
+            model_evidence_path=self._evidence(), model_gate_reasons=[],
+            manual_ledger_db=manual, manual_ledger_id='actual')
+        self.assertTrue(report['production_ready'])
+        self.assertEqual(report['manual_execution_maturity']['status'], 'available')
+        self.assertFalse(report['manual_execution_maturity']['evidence_complete'])
+        self.assertFalse(report['manual_execution_maturity']['model_performance_inference_allowed'])
 
 
 if __name__ == '__main__':

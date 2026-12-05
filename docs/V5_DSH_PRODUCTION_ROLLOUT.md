@@ -124,6 +124,60 @@ python scripts/run_v5_production.py `
 
 晚于尾盘窗口时该命令只应生成参考简报。不得把晚跑结果改名成正式推荐，也不得补造 14:50 行情。
 
+### 4.4 记录人工委托和真实 T+1 成交
+
+推荐系统不会连接券商，也不会自动下单。DSH 只能在用户完成委托后，把券商订单回报、成交回报和费用凭据明确录入独立账本。默认数据库为 `data/run_state/v5_manual_trade_ledger.db`；它与预测库、研究账本和模型影子库隔离。
+
+首次使用时建立一个长期账户账本，`created-at` 和后续全部时间均使用无时区北京时间：
+
+```powershell
+python scripts\v5_manual_trade_ledger.py init `
+  --ledger-id actual-account-1 `
+  --initial-cash 100000 `
+  --created-at 2026-12-07T09:00:00
+```
+
+买入订单必须记录信号、委托和券商订单编号。若来自正式推荐，还必须同时提供推荐运行标识、名次及当次报告文件；命令会保存报告 SHA-256，而不是只相信文件名。券商导出文件、截图归档或交割单用 `--evidence-file` 固定摘要，文件内容不会被解析、复制或上传：
+
+```powershell
+python scripts\v5_manual_trade_ledger.py order `
+  --ledger-id actual-account-1 --order-id 20261207-600000-buy-1 `
+  --external-order-id <券商订单编号> --code 600000 --side buy `
+  --signal-time 2026-12-07T14:50:05 --signal-price 10.00 `
+  --submitted-at 2026-12-07T14:50:20 --limit-price 10.01 --quantity 100 `
+  --arrival-time 2026-12-07T14:50:05 --arrival-price 10.00 `
+  --recommendation-run-id <当次scheduler_run_id> --recommendation-rank 1 `
+  --recommendation-report-file <当次正式报告路径> `
+  --evidence-source broker_order_export --evidence-reference <本机归档编号> `
+  --evidence-file <券商订单回报文件>
+```
+
+每笔实际成交单独追加。`fee` 必须是最终实际费用；费用分项 JSON 必须恰好包含 `commission`、`transfer`、`stamp`、`other`、`total`，合计须与 `fee` 一致。部分成交重复执行该命令，未成交不得补造成交：
+
+```powershell
+python scripts\v5_manual_trade_ledger.py fill `
+  --ledger-id actual-account-1 --order-id 20261207-600000-buy-1 `
+  --external-fill-id <券商成交编号> --filled-at 2026-12-07T14:50:23 `
+  --price 10.01 --quantity 100 --fee 5.01 `
+  --fee-components-json <费用分项JSON> `
+  --evidence-source broker_fill_export --evidence-reference <本机归档编号> `
+  --evidence-file <券商成交回报或交割单>
+```
+
+未成交撤单使用 `cancel`，券商拒单使用 `reject`。T+1 卖出仍先用 `order --side sell --exit-reason t1_exit`，再按真实回报使用 `fill`；账本会拒绝买入当日卖出和可卖股数不足。每个交易日 15:00 后用 `mark --prices-json` 保存全部持仓的收盘估值及来源；缺少逐交易日估值时仍可审计逐笔净盈亏，但不会计算组合 Sharpe、最大回撤或 Calmar。
+
+只读审计：
+
+```powershell
+python scripts\v5_manual_trade_ledger.py audit --ledger-id actual-account-1
+
+python scripts\audit_v5_production_acceptance.py `
+  --start 2026-12-07 --end (Get-Date -Format 'yyyy-MM-dd') `
+  --manual-ledger-id actual-account-1
+```
+
+事件只能按实际发生顺序追加，事件内容、顺序和尾部锚点由 SHA-256 链复核。该链可发现数据库内保留记录的改写、重排或单独截尾，但不能证明外部券商文件本身真实；因此凭据原件仍须保留并备份。实际人工交易可回答“账户真实赚亏多少”，但人工二次筛选会产生选择效应，不能替代全推荐队列至少 60 个独立 OOS 日的模型验收。
+
 ## 5. 安装、重启与回滚
 
 首次安装当前用户调度：

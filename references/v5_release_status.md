@@ -257,3 +257,11 @@
 - **自动统计但不虚报成交。** 新的成熟度报告给出 cohort、成熟行、胜率、Profit Factor、盈亏比、日收益、Sharpe 和回撤报价代理；达到 20 个对齐交易日后自动计算相对冻结 G 的配对区块 Bootstrap 区间。所有输出固定 `execution_verified=false`、`costs_applied=false`，因为一级报价没有证明盘口数量、排队、部分成交、人工实际委托和最低佣金。
 - **统一验收可见。** `scripts/audit_v5_model_shadow.py` 提供独立只读报告；生产验收和守护进程的滚动验收新增 `model_challenger_maturity`，但该字段只监控研究采集，不参与 `production_ready`。真正放行仍要求统一成交账本、冻结费用表、至少 60 个独立 OOS 日以及分年度、市场状态、多重检验和人工批准。
 - **隔离发布门禁。** 正式隔离入口通过 V5 318 项、全项目 906 项和动态冒烟 35/35；82 个运行模块导入、SQLite 快照、源状态守卫和隔离副本清理全部通过。证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261205T000711-1dd53de2\manifest.json`。
+
+## 2026-12-05 执行主线升级：人工实际成交追加账本
+
+- **补齐推荐到真实盈亏的人工入口。** `scripts/v5_manual_trade_ledger.py` 只记录用户已经完成的委托、部分成交、撤单、拒单、T+1 卖出和收盘估值，不连接券商、不发送订单、不从日 K 或报价推断成交。它复用 `ExecutionLedger` 的现金、FIFO、T+1 和限价校验，并将实际总费用纳入批次净收益。
+- **追加且可查改。** 独立 SQLite 库按事件序号保存规范 JSON、录入时间、前序摘要和事件摘要，账户行同时保存尾部序号与摘要。每次追加都在 `BEGIN IMMEDIATE` 事务内重放既有事件与候选事件；只读审计复核整个链及尾部锚点。该设计能发现保留记录的改写、重排和单独截尾，但不能认证用户提供的券商文件，因此每个事件另存来源、引用和可选文件 SHA-256。
+- **模型证据边界。** 买单可以绑定调度运行、推荐名次和报告摘要；审计单列未绑定买单、无凭据文件摘要、无费用分项、T+1 漏卖和净值缺口。人工选择后的成交只用于账户实际收益和执行质量复核，固定 `model_performance_inference_allowed=false`，不会用选择后的少量交易打开模型或生产门禁。
+- **统一验收可见。** `audit_v5_production_acceptance.py --manual-ledger-id ...` 可把指定人工账本成熟度加入统一 JSON；不指定时明确为 `not_configured`，不存在时为 `unavailable`，两者都不会把缺失成交当成零收益。人工账本没有对既有预测库、权重、调度或研究账本做迁移。
+- **节点发布门禁。** 隔离副本通过 V5 325 项、全项目 913 项和动态冒烟 35/35；83 个运行模块导入、35 个 SQLite 一致性快照、源工作区状态守卫和副本清理均通过。最终证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261205T091816-dcb181c7\manifest.json`。
