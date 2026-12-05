@@ -253,3 +253,5 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 生产任务现会把合格 14:50 横截面的 G 因子矩阵写到独立 `data/cache/model_shadow_v5.db`，并从 2026-12-07 14:50 起同时保存冻结 ElasticNet 的前向分数，供后续用相同真实时点、相同 T+1 标签和相同成本比较。这个 ElasticNet 只由完整日线代理训练，工件固定 `release_eligible=false`；它不参与生产排序、简报选股或权重更新。DSH 不需要安装 LightGBM 来运行生产推荐；只有研究挑战者训练需要 `pip install -r requirements-research.txt`。在模型阶段 D 通过前，不得覆盖 `data/weights/v1.json`，也不得把代理报告中的高收益写进生产简报。
 
 统一验收 JSON 的 `model_challenger_maturity` 会自动列出冻结 G、三组 G 消融和 ElasticNet 的 cohort 数、成熟 cohort、胜率、Profit Factor、日收益代理、回撤代理及相对 G 的配对区块 Bootstrap。该字段使用入场卖一与 T+1 同时点买一，只是偏保守的报价侧比较；它明确保持 `execution_verified=false`、`costs_applied=false`，不能代替人工成交账本和券商费用。
+
+同一字段还包含冻结的成本敏感性，而不是只看毛收益。三个预注册情景均假设每只证券按 10,000 元报价名义金额，佣金率 0.03%、单边最低 5 元、过户费率 0.001%、卖出印花税率 0.05%，并分别增加每边 0、5、10 个基点的不利滑点。输出保存完整情景和规范 SHA-256；达到 20 个对齐日后，每个情景单独将挑战者与冻结 G 做配对区块 Bootstrap。以上费率只是统一比较用的零售账户假设，不代表用户券商真实费率，也未处理盘口数量、排队或部分成交，所以 `cost_sensitivity_applied=true` 不会把 `costs_applied` 或 `execution_verified` 改成真。真实净收益仍以 4.4 节人工成交账本为准。

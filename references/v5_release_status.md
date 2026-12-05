@@ -265,3 +265,10 @@
 - **模型证据边界。** 买单可以绑定调度运行、推荐名次和报告摘要；审计单列未绑定买单、无凭据文件摘要、无费用分项、T+1 漏卖和净值缺口。人工选择后的成交只用于账户实际收益和执行质量复核，固定 `model_performance_inference_allowed=false`，不会用选择后的少量交易打开模型或生产门禁。
 - **统一验收可见。** `audit_v5_production_acceptance.py --manual-ledger-id ...` 可把指定人工账本成熟度加入统一 JSON；不指定时明确为 `not_configured`，不存在时为 `unavailable`，两者都不会把缺失成交当成零收益。人工账本没有对既有预测库、权重、调度或研究账本做迁移。
 - **节点发布门禁。** 隔离副本通过 V5 325 项、全项目 913 项和动态冒烟 35/35；83 个运行模块导入、35 个 SQLite 一致性快照、源工作区状态守卫和副本清理均通过。最终证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261205T091816-dcb181c7\manifest.json`。
+
+## 2026-12-05 模型主线升级：冻结成本敏感性
+
+- **不再只展示毛报价收益。** `core/model_shadow_evaluation_v5.py` 在相同成熟 Top 3 队列上，固定计算每只 10,000 元名义金额的三档成本情景：佣金率 0.03%、单边最低 5 元、过户费率 0.001%、卖出印花税率 0.05%，以及每边额外 0／5／10bp 不利滑点。金额按分四舍五入，情景全文和规范 SHA-256 随报告输出。
+- **同情景比较 G 与挑战者。** 满 20 个对齐交易日后，除原毛收益配对比较外，每个冻结成本情景分别执行配对区块 Bootstrap。测试覆盖成本递增时净代理收益严格下降、未成熟标签保持空值，以及 25 日候选相对 G 的成本后区间计算。
+- **边界不变。** 情景是统一敏感性假设，不是用户券商费率，也没有盘口数量、排队、部分成交或人工实际委托证据。输出固定 `cost_sensitivity_applied=true`，同时保持 `costs_applied=false`、`execution_verified=false`，不参与 `production_ready`；真实费用和净收益继续来自人工实际成交账本。
+- **节点发布门禁。** 隔离副本通过 V5 327 项、全项目 915 项和动态冒烟 35/35；83 个运行模块导入、SQLite 一致性快照、源状态守卫和副本清理全部通过。证据 manifest：`C:\Users\Administrator\AppData\Local\Temp\stock-picker-v5-artifacts-20261205T093558-32fd8740\manifest.json`。

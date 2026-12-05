@@ -144,11 +144,13 @@ def _model_shadow_maturity(intraday_db, model_shadow_db, start, end, trading_day
         summary = summarize_model_shadow(joined, top_n=3)
     except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
         return {'status': 'unavailable', 'reason': str(exc), 'top_n': 3,
-                'models': [], 'comparisons_vs_g': [],
-                'execution_verified': False, 'costs_applied': False}
+                'models': [], 'comparisons_vs_g': [], 'cost_comparisons_vs_g': [],
+                'execution_verified': False, 'costs_applied': False,
+                'cost_sensitivity_applied': False}
     return {'status': 'available', 'reason': None, **summary,
-            'notice': ('冻结模型的 T+1 买一/卖一报价代理成熟度；不含数量、排队、'
-                       '部分成交或费用，不参与 production_ready。')}
+            'notice': ('冻结模型的 T+1 买一/卖一报价代理成熟度；成本敏感性只采用'
+                       '冻结假设，不含数量、排队、部分成交或实际券商费用，'
+                       '不参与 production_ready。')}
 
 
 def _manual_execution_maturity(manual_ledger_db, manual_ledger_id, trading_day_fn):

@@ -36,12 +36,15 @@ def main(argv=None):
         exit_code = 0
     except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
         result = {'status': 'unavailable', 'reason': str(exc),
-                  'models': [], 'comparisons_vs_g': [], 'top_n': args.top_n,
-                  'execution_verified': False, 'costs_applied': False}
+                  'models': [], 'comparisons_vs_g': [], 'cost_comparisons_vs_g': [],
+                  'top_n': args.top_n,
+                  'execution_verified': False, 'costs_applied': False,
+                  'cost_sensitivity_applied': False}
         exit_code = 1
     result.update({'version': 1, 'start': args.start.isoformat(),
                    'end': args.end.isoformat(),
-                   'notice': ('T+1 买一/卖一报价代理，不含数量、排队、部分成交或费用；'
+                   'notice': ('T+1 买一/卖一报价代理；成本敏感性采用冻结假设，'
+                              '不含数量、排队、部分成交或实际券商费用，'
                               '不得作为生产模型放行证据。')})
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return exit_code

@@ -119,11 +119,27 @@ class ModelShadowEvaluationTests(unittest.TestCase):
         self.assertTrue(all(not row['passed_minimum_days']
                             for row in summary['comparisons_vs_g']))
         self.assertFalse(summary['costs_applied'])
+        self.assertTrue(summary['cost_sensitivity_applied'])
+        self.assertEqual(len(summary['cost_sensitivity_spec_hash']), 64)
+        self.assertEqual(len(summary['cost_comparisons_vs_g']), 12)
+        self.assertTrue(all(not row['passed_minimum_days']
+                            for row in summary['cost_comparisons_vs_g']))
+        for row in summary['models']:
+            scenarios = row['cost_sensitivity']
+            self.assertEqual([item['adverse_slippage_bps_per_side'] for item in scenarios],
+                             [0, 5, 10])
+            net = [item['mean_return'] for item in scenarios]
+            self.assertTrue(all(value < row['mean_gross_quote_return'] for value in net))
+            self.assertGreater(net[0], net[1])
+            self.assertGreater(net[1], net[2])
 
     def test_missing_t1_snapshot_is_immature_not_zero(self):
         summary = summarize_model_shadow(self._joined(with_exit=False), top_n=2)
         self.assertEqual({row['mature_cohorts'] for row in summary['models']}, {0})
         self.assertTrue(all(row['mean_gross_quote_return'] is None
+                            for row in summary['models']))
+        self.assertTrue(all(all(item['mean_return'] is None
+                                for item in row['cost_sensitivity'])
                             for row in summary['models']))
 
     def test_tampered_challenger_score_is_rejected(self):
@@ -136,6 +152,41 @@ class ModelShadowEvaluationTests(unittest.TestCase):
             is_trading_day=self.calendar)
         with self.assertRaisesRegex(ValueError, '重放'):
             join_model_shadow_scores(self.shadow, panel)
+
+    def test_tampered_quote_return_is_rejected_before_cost_analysis(self):
+        received = self._store('2026-12-07', [10.2, 9.8, 10.0], 'run-entry')
+        record_model_shadow(
+            self.shadow, self._model_rows(), received,
+            scheduler_run_id='run-entry', challenger_artifact=self._artifact())
+        self._store('2026-12-08', [10.4, 9.7, 10.1], 'run-exit')
+        panel = build_t1_quote_panel(
+            self.quotes, date(2026, 12, 7), date(2026, 12, 7),
+            is_trading_day=self.calendar)
+        panel.loc[0, 'gross_quote_return'] = 99
+        with self.assertRaisesRegex(ValueError, '收益与买一卖一'):
+            join_model_shadow_scores(self.shadow, panel)
+
+    def test_cost_adjusted_paired_comparison_uses_same_frozen_scenario(self):
+        rows = []
+        for offset in range(25):
+            signal = pd.Timestamp('2026-01-05') + pd.Timedelta(days=offset)
+            for model_id, model_hash, exit_price in (
+                    ('g_frozen_v1', 'a' * 64, 10.10),
+                    ('candidate', 'b' * 64, 10.20)):
+                rows.append({
+                    'model_id': model_id, 'model_spec_hash': model_hash,
+                    'signal_time': signal, 'rank': 1, 'cohort_present': True,
+                    'label_available_at': signal + pd.Timedelta(days=1),
+                    'entry_ask1_price': 10.0, 'exit_bid1_price': exit_price,
+                    'gross_quote_return': exit_price / 10.0 - 1,
+                })
+        summary = summarize_model_shadow(pd.DataFrame(rows), top_n=1,
+                                         samples=200, seed=7)
+        self.assertEqual(len(summary['cost_comparisons_vs_g']), 3)
+        self.assertTrue(all(row['passed_minimum_days']
+                            for row in summary['cost_comparisons_vs_g']))
+        self.assertTrue(all(row['beats_g_at_95pct']
+                            for row in summary['cost_comparisons_vs_g']))
 
 
 if __name__ == '__main__':

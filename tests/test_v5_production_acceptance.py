@@ -142,6 +142,7 @@ class ProductionAcceptanceTests(unittest.TestCase):
         self.assertEqual(report['model_challenger_maturity']['status'], 'unavailable')
         self.assertFalse(report['model_challenger_maturity']['execution_verified'])
         self.assertFalse(report['model_challenger_maturity']['costs_applied'])
+        self.assertFalse(report['model_challenger_maturity']['cost_sensitivity_applied'])
 
     def test_model_evidence_is_bound_to_frozen_artifacts(self):
         self._day()
