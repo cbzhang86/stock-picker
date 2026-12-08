@@ -80,6 +80,15 @@ class PredictionTracker:
             cols = {r[1] for r in c.execute("PRAGMA table_info(outcomes)").fetchall()}
             if 'status' not in cols:
                 c.execute("ALTER TABLE outcomes ADD COLUMN status TEXT")
+            # 2026-12-08 用户 m26890 方案1：ensemble 第二意见落库供复盘。
+            # 五列一次新增；存量行为 NULL（表示当时未采集，语义≠0）。
+            pcols = {r[1] for r in c.execute("PRAGMA table_info(predictions)").fetchall()}
+            for _col, _ddl in (
+                    ('ensemble_score', 'REAL'), ('expert_score', 'REAL'),
+                    ('expert_delta', 'REAL'), ('expert_coverage', 'REAL'),
+                    ('confidence', 'TEXT')):
+                if _col not in pcols:
+                    c.execute(f"ALTER TABLE predictions ADD COLUMN {_col} {_ddl}")
 
             c.execute("""
                 CREATE INDEX IF NOT EXISTS idx_predictions_date
@@ -148,12 +157,20 @@ class PredictionTracker:
                 cutoff = str(rec.get('quote_cutoff') or '')
                 if len(cutoff) != 14 or not cutoff.isdigit():
                     raise ValueError('推荐缺少有效行情截止时间，批次未写入')
+                # 2026-12-08 方案1：非有限/缺失一律写 NULL（契约 B：不伪造 0）
+                _ens = numeric.opt_float(rec.get('ensemble_score'))
+                _exp = numeric.opt_float(rec.get('expert_score'))
+                _del = numeric.opt_float(rec.get('expert_delta'))
+                _cov = numeric.opt_float(rec.get('expert_coverage'))
+                _conf = str(rec.get('confidence') or '') or None
                 cur = conn.execute("""INSERT INTO predictions
-                    (date,code,name,mode,score,rating,buy_price,model_version,factor_scores,created_at)
-                    VALUES (?,?,?,'short',?,?,?,?,?,?)""",
+                    (date,code,name,mode,score,rating,buy_price,model_version,factor_scores,created_at,
+                     ensemble_score,expert_score,expert_delta,expert_coverage,confidence)
+                    VALUES (?,?,?,'short',?,?,?,?,?,?,?,?,?,?,?)""",
                     (date, code.zfill(6), rec.get('name', ''), rec.get('score', 0),
                      rec.get('rating', ''), rec.get('price', 0), 'v1',
-                     json.dumps(rec.get('breakdown', {}), ensure_ascii=False, default=str), created))
+                     json.dumps(rec.get('breakdown', {}), ensure_ascii=False, default=str), created,
+                     _ens, _exp, _del, _cov, _conf))
                 conn.execute('''INSERT INTO prediction_provenance_v5
                     (prediction_id,quote_cutoff,source,created_at,quote_source_time,quote_received_at,
                      scheduler_run_id,intraday_snapshot_received_at)

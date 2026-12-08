@@ -68,6 +68,9 @@ class BacktestResult:
     avg_return_rule: float = 0.0
     win_rate_rule: float = 0.0
     rule_exit_breakdown: Dict = field(default_factory=dict)
+    # 2026-12-08 用户 m26890 方案1：ensemble 第二意见分桶统计
+    # （按 confidence 分 high/medium/conflict/low_coverage/未采集，比对 T+1 收益）
+    ensemble_performance: Dict = field(default_factory=dict)
 
 
 class BacktestEngine:
@@ -281,6 +284,12 @@ class BacktestEngine:
                     'buy_price': rec.get('price', 0),
                     'allocation_pct': rec.get('allocation_pct', 0),
                     'factor_breakdown': rec.get('breakdown', {}),
+                    # 2026-12-08 方案1：回测逐日 fusion 由 strategy.run() 内完成
+                    # （fusion 块不跳过回测），此处把第二意见字段带入分桶统计。
+                    'ensemble_score': rec.get('ensemble_score'),
+                    'confidence': rec.get('confidence'),
+                    'expert_delta': rec.get('expert_delta'),
+                    'expert_coverage': rec.get('expert_coverage'),
                 })
 
         # 6. 计算收益指标 + 仓位模拟
@@ -321,7 +330,9 @@ class BacktestEngine:
             monthly_returns=pf['monthly_returns'],
             equity_curve=pf['equity_curve'],
             factor_performance=base_result.factor_performance,
-            trade_details=pf['trade_details'],  # 全量明细（此前 [:50] 截断，明细表只有前50条）
+            ensemble_performance=getattr(base_result, 'ensemble_performance', {}) or {},
+            trade_details=pf['trade_details'],
+  # 全量明细（此前 [:50] 截断，明细表只有前50条）
             benchmark_available=base_result.benchmark_available,
         )
 
@@ -1054,8 +1065,13 @@ class BacktestEngine:
                 'code': code,
                 'name': rec.get('name', ''),
                 'score': rec.get('score', 0),
+                # 2026-12-08 方案1：第二意见分桶所需的逐笔口径
+                'ensemble_score': rec.get('ensemble_score'),
+                'confidence': rec.get('confidence'),
+                'expert_delta': rec.get('expert_delta'),
                 'buy_price': buy_price,
                 'open_t1': open_t1,
+
                 'close_t1': close_t1,
                 'return_t1': round(ret_t1, 2) if ret_t1 is not None else None,
                 # P0-D：卖出规则路径口径（止盈/止损/时间止损，严格 T+1）
@@ -1152,7 +1168,9 @@ class BacktestEngine:
             benchmarks=benchmarks,
             monthly_returns=monthly_returns,
             factor_performance=factor_performance,
+            ensemble_performance=self._calc_ensemble_performance(trade_details),
             trade_details=trade_details[:50],  # 前50条明细
+
             benchmark_available=benchmark_available,
         )
 
@@ -1810,6 +1828,38 @@ class BacktestEngine:
                 'verdict': verdict,
             }
         return result
+
+    @staticmethod
+    def _calc_ensemble_performance(trade_details: List[Dict]) -> Dict:
+        """2026-12-08 方案1：按 ensemble confidence 分桶统计 T+1 收益。
+
+        这是回答"第二意见是否有信息增量"的最小可回测证据：若 conflict 档
+        T+1 收益显著低于 high 档，则 drop 门控有据；若各档无差异，门控应关停。
+        缺失/非有限 ensemble 字段归入 'missing'，不与 0 分混淆。
+        """
+        import math as _math
+        buckets: Dict[str, List[float]] = {}
+        for td in trade_details:
+            ret = td.get('return_t1')
+            if ret is None:
+                continue
+            try:
+                ret_f = float(ret)
+            except (TypeError, ValueError):
+                continue
+            if not _math.isfinite(ret_f):
+                continue
+            conf = str(td.get('confidence') or '') or 'missing'
+            buckets.setdefault(conf, []).append(ret_f)
+        out: Dict[str, Dict] = {}
+        for conf, rets in sorted(buckets.items()):
+            arr = list(rets)
+            out[conf] = {
+                'n': len(arr),
+                'avg_return_t1': round(float(np.mean(arr)), 4),
+                'win_rate': round(float(np.mean(np.array(arr) > 0) * 100), 2),
+            }
+        return out
 
     @staticmethod
     def _judge_factor(win_n, lose_n, spread, ic, n) -> str:

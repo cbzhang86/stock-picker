@@ -135,6 +135,17 @@ short_term:
         - [0.65, 3]
         - [0.55, 2]
       fallback_top_n: 1
+    # ── 专家 Ensemble 第二意见门控（2026-12-08 用户 m26890 方案1）──────────
+    # 现状：fusion 在选股之后才跑，唯一消费方是 portfolio_optimizer 的仓位加权；
+    # n<=2 时数学上不改仓位，且五维数据大多取不到 → 第二意见此前是装饰性的。
+    # 本门控让 conflict（专家与主模型分歧>25 且覆盖率达标）真正影响候选：
+    #   drop   —— 从正式推荐剔除（默认）；实盘生效，回测保留样本用于分桶验证。
+    #   shadow —— 降级为影子观察（不进正式推荐，仍落 mode=shadow 与回测样本）。
+    #   warn   —— 仅告警不改列表（等价于关停门控，保留历史行为）。
+    # enabled: false 亦等价于 warn。字段落 predictions 与 run_context 供复盘。
+    ensemble_policy:
+      enabled: true
+      conflict_action: drop
     exclude_st: true
     exclude_limit_up: true    # 涨停封死的股票（2026-09-05 P0-E：limit_up_amount 无数据源，
                               # 改用代理规则 pct_chg >= 板块上限×0.98 直接硬过滤）
@@ -229,6 +240,7 @@ long_term:
 
 # ---- 模型迭代 ----
 model:
+  # 2026-12-08 全仓走查：version_dir/min_records_for_optimize 均无 Python 读取方；生产权重目录由 core/scoring_model.py:127 写死 data/weights，优化阈值由 feedback/optimizer.py:126 硬编码 60 且生产未实例化 WeightsOptimizer。两键保留仅为兼容配置展示，非生产逻辑。
   version_dir: data/weights
   min_records_for_optimize: 60   # 至少积累60条推荐记录才触发优化
 
@@ -262,6 +274,7 @@ backtest:
 
 # ---- 推送 ----
 notifications:
+  # 2026-12-08 全仓走查：console 无 Python 读取方；实际推送由外部宿主代管（scripts/daily_job.py:43-45），保留仅为外部宿主兼容。
   console: true                  # 控制台输出
 
 # ---- 维护任务 ----
@@ -304,3 +317,10 @@ maintenance:
   # 运行标识并只注入给 eod 子进程（宽松模式：证据写失败只记录不阻断）。
   # 置 false 可退回「无证据链的简化链路」。
   eod_audit_chain: true
+  # V5 调度生产门禁（2026-12-08）：守护进程调用 run_v5_production 前读取
+  # data/run_state/v5_acceptance_latest.json，只有 production_ready 为 true 才放行。
+  # 定稿模型证据必须由 scripts/publish_model_release_evidence.py 发布到
+  # data/run_state/v5_model_release_evidence.json；未完成人工复核与定稿发布前，
+  # 门禁拦下所有正式 run（宁缺不错）。
+  # 置 false 可关闭门禁、退回「只看调度回执」的旧行为。
+  v5_production_gate: true

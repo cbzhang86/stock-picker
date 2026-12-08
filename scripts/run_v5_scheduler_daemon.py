@@ -388,6 +388,72 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
     return 'run', len(attempted) + 1
 
 
+def _production_gate_enabled(config_path=None):
+    """Read maintenance.v5_production_gate; any failure keeps the gate on."""
+    path = Path(config_path) if config_path is not None else ROOT / 'config.yml'
+    try:
+        import yaml
+        config = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+        maintenance = config.get('maintenance') or {}
+        return maintenance.get('v5_production_gate') is not False
+    except Exception:
+        return True
+
+
+def production_gate_decision(now=None, *, path=ACCEPTANCE, config_path=None,
+                             gate_enabled=None, snapshot_fn=None):
+    """Return (blocked, detail) for the V5 production gate.
+
+    The gate only reads the latest acceptance audit; it never relaxes its
+    verdict. A stale audit is refreshed through snapshot_fn when supplied so
+    that a newly published model release evidence can unblock the same day.
+    """
+    now = now or _now()
+    if gate_enabled is None:
+        gate_enabled = _production_gate_enabled(config_path)
+    if not gate_enabled:
+        return False, {'reason': 'disabled'}
+    path = Path(path)
+    evidence_path = ROOT / 'data' / 'run_state' / MODEL_EVIDENCE.name
+
+    def load():
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    report = load()
+    stale = (report is None or report.get('version') != 1 or
+             report.get('end') != now.date().isoformat())
+    if stale and snapshot_fn is not None:
+        try:
+            snapshot_fn()
+        except Exception as exc:
+            return True, {'reason': 'acceptance_refresh_failed', 'error': str(exc),
+                          'path': str(path)}
+        report = load()
+    if not isinstance(report, dict) or report.get('version') != 1:
+        return True, {'reason': 'acceptance_missing', 'path': str(path)}
+    flags = {key: report.get(key) for key in
+             ('reference_service_ready', 'formal_data_ready', 'model_ready',
+              'production_ready')}
+    if report.get('production_ready') is True:
+        return False, {'reason': 'ready', 'flags': flags, 'path': str(path)}
+    reasons = [key + '_false' for key in ('formal_data_ready', 'model_ready')
+               if report.get(key) is not True]
+    declared = report.get('model_evidence_reasons')
+    if isinstance(declared, list) and declared:
+        reasons.append('model_evidence: ' + '; '.join(str(item) for item in declared[:3]))
+    gate_reasons = report.get('model_gate_reasons')
+    if isinstance(gate_reasons, list) and gate_reasons:
+        reasons.append('model_gate: ' + '; '.join(str(item) for item in gate_reasons[:3]))
+    return True, {'reason': 'production_not_ready', 'flags': flags,
+                  'reasons': reasons, 'path': str(path),
+                  'model_evidence_path': str(evidence_path)}
+
 def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                 run_fn=run_production, prewarm_state=PREWARM_STATE,
                 prewarm_fn=None, universe_fn=_fresh_universe, trading_day_fn=None,
@@ -395,7 +461,7 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                 kline_prewarm_fn=None, kline_universe_fn=None,
                 kline_ready_fn=_kline_cache_status,
                 calendar_hint_fn=None, calendar_refresh_state=CALENDAR_REFRESH_STATE,
-                calendar_refresh_fn=None, now_fn=_now):
+                calendar_refresh_fn=None, now_fn=_now, production_gate_fn=None):
     now = now or now_fn()
     refresh_action, refresh_detail = calendar_refresh_decision(
         now, state_path=calendar_refresh_state, trading_day_fn=trading_day_fn)
@@ -484,6 +550,10 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
         if kline_action is not None:
             return kline_action, kline_detail
     action, detail = scheduler_decision(now, receipts_dir)
+    if action == 'run' and production_gate_fn is not None:
+        blocked, gate_detail = production_gate_fn(now)
+        if blocked:
+            return 'production_gate_blocked', gate_detail
     if action == 'run':
         code, receipt = run_fn(root=root, receipts_dir=receipts_dir, logs_dir=logs_dir,
                                scheduled_date=now.date(), trigger='user_session_daemon')
@@ -574,7 +644,9 @@ def main():
         while True:
             now = _now()
             try:
-                action, detail = daemon_tick(now)
+                gate_fn = lambda current: production_gate_decision(
+                    current, snapshot_fn=lambda: write_acceptance_snapshot(current.date()))
+                action, detail = daemon_tick(now, production_gate_fn=gate_fn)
                 if acceptance_snapshot_needed(action, now.date()):
                     try:
                         summary = write_acceptance_snapshot(now.date())
@@ -593,7 +665,7 @@ def main():
                 _atomic_json(HEARTBEAT, {'version': 1, 'pid': os.getpid(),
                                          'checked_at_beijing': now.isoformat(),
                                          'action': action, 'detail': detail})
-                if action in ('run', 'receipt_error', 'attempts_exhausted'):
+                if action in ('run', 'receipt_error', 'attempts_exhausted', 'production_gate_blocked'):
                     logging.info('scheduler action=%s detail=%s', action, detail)
             except Exception:
                 logging.exception('V5 调度循环异常；下个轮询周期继续')

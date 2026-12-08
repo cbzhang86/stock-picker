@@ -112,6 +112,47 @@ class ShortTermStrategy(BaseStrategy):
         self.market_gate = MarketGate(buy_cfg.get('market_gate') or {})
         self._gate_enabled = bool(self.market_gate.enabled)
         self._last_gate = None
+        # 2026-12-08 用户 m26890 方案1：专家 ensemble 第二意见门控。
+        # 默认 drop（conflict 票剔除正式推荐）；回测模式沿用全样本以便分桶验证。
+        _ep = buy_cfg.get('ensemble_policy') or {}
+        self.ensemble_policy_enabled = bool(_ep.get('enabled', True))
+        self.ensemble_conflict_action = str(_ep.get('conflict_action', 'drop') or 'drop')
+        self._ensemble_dropped = []
+
+    def _apply_ensemble_conflict_policy(self, recommendations: List[Dict], is_backtest: bool) -> List[Dict]:
+        """2026-12-08 用户 m26890 方案1：conflict 第二意见门控（可单测）。
+
+        回测模式刻意跳过：保留 conflict 样本供 backtest_engine 分桶验证门控是否值得。
+        实盘按 ensemble_policy(conflict_action) 处理 —— drop 剔除 / shadow 降级为影子 /
+        warn/off 仅告警不改列表（未知值按 warn）。剔除清单写 self._ensemble_dropped
+        供 _emit_run_context 存档。
+        """
+        self._ensemble_dropped = []
+        if not self.ensemble_policy_enabled or is_backtest or not recommendations:
+            return recommendations
+        _action = self.ensemble_conflict_action
+        if _action in ('drop', 'shadow'):
+            _kept, _dropped = [], []
+            for rec in recommendations:
+                if rec.get('confidence') == 'conflict':
+                    rec['ensemble_conflict'] = True
+                    if _action == 'shadow':
+                        rec['shadow'] = True
+                        rec['shadow_reason'] = '专家ensemble冲突（第二意见否决）'
+                        _kept.append(rec)
+                    else:
+                        _dropped.append(rec)
+                else:
+                    _kept.append(rec)
+            self._ensemble_dropped = _dropped
+            if _dropped:
+                logger.warning(
+                    f"ensemble conflict 门控({_action}): 剔除 {len(_dropped)} 只 "
+                    f"{[r.get('code') for r in _dropped]}")
+            return _kept
+        if _action not in ('warn', 'off', ''):
+            logger.warning(f"未知 ensemble conflict_action={_action!r}，按 warn 处理")
+        return recommendations
 
     def run(self, market_data: Dict = None) -> List[Dict]:
         """
@@ -603,6 +644,7 @@ class ShortTermStrategy(BaseStrategy):
                 rec['confidence'] = verdict.confidence
                 rec['weight_factor'] = confidence_to_weight_factor(verdict.confidence)
                 rec['expert_breakdown'] = verdict.expert_breakdown
+                rec['expert_coverage'] = round(float(verdict.coverage), 4)
                 if verdict.confidence == 'conflict':
                     logger.warning(
                         f"[{rec.get('code')}] 专家 ensemble 冲突: "
@@ -619,6 +661,9 @@ class ShortTermStrategy(BaseStrategy):
             )
         except Exception as e:
             logger.warning(f"ExpertEnsemble 融合失败，降级到仅主模型分数: {str(e)[:120]}")
+
+        # 2026-12-08 用户 m26890 方案1：让 conflict 第二意见真正否决/降级候选。
+        recommendations = self._apply_ensemble_conflict_policy(recommendations, is_backtest)
 
         # 组合优化：评分加权仓位分配（传入 ensemble_score 让 portfolio_optimizer 可选使用）
         # 组合层风控①（架构对标 #2）：同板块数量上限——top3 若全是同一板块
@@ -783,7 +828,14 @@ class ShortTermStrategy(BaseStrategy):
             # 关联 run_id 到推荐（使 predictions DB 与 run_context 可关联）
             recs_out = []
             for r in (recommended or []):
-                recs_out.append({'code': r.get('code'), 'score': r.get('score')})
+                recs_out.append({
+                    'code': r.get('code'), 'score': r.get('score'),
+                    'ensemble_score': r.get('ensemble_score'),
+                    'confidence': r.get('confidence'),
+                    'expert_delta': r.get('expert_delta'),
+                    'expert_coverage': r.get('expert_coverage'),
+                    'expert_score': r.get('expert_score'),
+                })
                 try:
                     r['run_id'] = run_id
                 except Exception:
@@ -834,6 +886,14 @@ class ShortTermStrategy(BaseStrategy):
                     'config_min_score': self.min_score,
                 },
                 'regime': regime,
+                'ensemble': {
+                    'policy_enabled': self.ensemble_policy_enabled,
+                    'conflict_action': self.ensemble_conflict_action,
+                    'dropped': [{'code': d.get('code'), 'score': d.get('score'),
+                                 'confidence': d.get('confidence'),
+                                 'delta': d.get('expert_delta')}
+                                for d in (getattr(self, '_ensemble_dropped', []) or [])],
+                },
                 'recommended': recs_out,
                 'data_source_status': self._safe_data_source_status(),
                 'stop_reason': getattr(self, '_stop_reason', None),
