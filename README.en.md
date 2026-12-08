@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](#license)
-[![Compatible with](https://img.shields.io/badge/Claude%20Code-Skill-8A2BE2)](SKILL.md)
+[![Skill](https://img.shields.io/badge/Skill-SKILL.md-8A2BE2)](SKILL.md)
 
 **Stock-Picker V4.5 (2026-12-08 data-source hardening) — Full-Stack Multi-Factor Quantitative Stock Selection Framework**
 
@@ -570,11 +570,10 @@ All are locked by **guard tests**: forget any one when adding a factor and the s
 
 ## AI Assistant Integration
 
-Supported via `SKILL.md`:
+Supported via `SKILL.md`, a single-file guide written to the generic skill convention and kept at the repository root:
 
-- **Claude Code** — auto-detected from project root
-- **OpenClaw** — place `SKILL.md` into `~/.claude/skills/stock-picker/`
-- **Hermes** — point skill config to `SKILL.md` path
+- Assistants with skill support — read `SKILL.md` from the project root and drive the project conversationally
+- Other assistants — attach `SKILL.md` as context, or place it wherever that assistant keeps its skills
 
 Example prompts:
 
@@ -606,7 +605,7 @@ MIT (no LICENSE file in the repo yet; this section is the statement)
 ---
 
 <div align="center">
-Maintained by <a href="https://github.com/cbzhang86">cbzhang86</a> · Built with <a href="https://claude.ai/code">Claude Code</a>
+Maintained by <a href="https://github.com/cbzhang86">cbzhang86</a>
 
 If you find this project helpful, please ⭐
 </div>

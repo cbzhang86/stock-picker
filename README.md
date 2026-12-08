@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](#许可证)
-[![Compatible with](https://img.shields.io/badge/Claude%20Code-Skill-8A2BE2)](SKILL.md)
+[![Skill](https://img.shields.io/badge/Skill-SKILL.md-8A2BE2)](SKILL.md)
 
 **Stock-Picker V4.5（2026-12-08 数据源加固版）— 全栈多因子量化选股框架**
 
@@ -567,11 +567,10 @@ stock-picker/
 
 ## AI 助手集成
 
-本项目通过 `SKILL.md` 支持与 AI 编程助手对话式交互。兼容：
+本项目通过 `SKILL.md` 支持与 AI 编程助手对话式交互。`SKILL.md` 是按通用 Skill 规范写的单文件说明书，放在仓库根目录：
 
-- **Claude Code** — 仓库根目录 `SKILL.md`，自动识别
-- **OpenClaw** — 将 `SKILL.md` 放入 `~/.claude/skills/stock-picker/`
-- **Hermes** — 技能配置指向 `SKILL.md` 路径
+- 支持技能的助手 — 从项目根目录读取 `SKILL.md` 后即可对话式调用
+- 其他助手 — 直接把 `SKILL.md` 作为上下文附件，或按该助手的技能目录约定放置
 
 ### 示例对话
 
@@ -603,7 +602,7 @@ MIT（仓库内暂无 LICENSE 文件，以本节声明为准）
 ---
 
 <div align="center">
-由 <a href="https://github.com/cbzhang86">cbzhang86</a> 维护 · 使用 <a href="https://claude.ai/code">Claude Code</a> 辅助开发
+由 <a href="https://github.com/cbzhang86">cbzhang86</a> 维护
 
 如果这个项目对你有帮助，欢迎 ⭐
 </div>
