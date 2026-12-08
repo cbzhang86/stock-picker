@@ -129,6 +129,12 @@ class ShortTermStrategy(BaseStrategy):
         self._run_timings = {}
         self._stop_reason = None
         self._model_notices = []
+        # 2026-12-08 审查（MED 状态残留）：_shadow_mode/_shadow_reason 只在 __init__
+        # 与设置处赋值，run() 不重置 —— 同一进程内第二次 run()（回测/多模式复用）
+        # 会继承上一次的影子标记，把正式推荐误标成 shadow 落库。
+        self._shadow_mode = False
+        self._shadow_reason = None
+        self._last_gate = None
 
         # 回测模式标志（从 market_data 传入，非回测时为 False）
         is_backtest = market_data and market_data.get('backtest_mode', False)
@@ -836,7 +842,10 @@ class ShortTermStrategy(BaseStrategy):
                             'total_seconds': round(time.perf_counter() - self._run_started, 3)
                             if hasattr(self, '_run_started') else None},
             }
-            with open(path, 'x', encoding='utf-8') as f:
+            # 2026-12-08 审查（MED）：原来用 'x' 独占创建，同日第二次运行（重跑/
+            # 盘中早跑后正式跑）直接抛 FileExistsError 被下面 except 静默吞掉，
+            # run_context 停在那次早期运行的残档上。改为覆盖写。
+            with open(path, 'w', encoding='utf-8') as f:
                 json.dump(ctx, f, ensure_ascii=False, indent=2, default=str)
             logger.info(f"run_context 已写入: {path}")
         except Exception as e:
@@ -1138,7 +1147,11 @@ class ShortTermStrategy(BaseStrategy):
             risk_result = self.risk_filter.check_stock(stock, data_engine=self.data_engine)
             stock['risk_check'] = risk_result
 
-            if risk_result['passed'] or risk_result['score_penalty'] < 0.8:
+            # 2026-12-08 审查：原为 risk_result['passed'] or score_penalty < 0.8，
+            # 而 check_stock 的 passed 定义本身就是 (无原因 or penalty < 0.8)，
+            # 第二个条件恒为第一个的子集 —— 纯冗余。改成只看 passed，阈值只在
+            # risk_filter 一处维护（与 long_term.py 的同一处收敛口径一致）。
+            if risk_result['passed']:
                 # 设置风险评分（0-100，越高越安全）
                 stock['risk_score'] = 100.0 * (1.0 - risk_result.get('score_penalty', 0))
                 candidates.append(stock)
@@ -1196,15 +1209,22 @@ class ShortTermStrategy(BaseStrategy):
         hot_count = len(hot_df) if hot_df is not None and not hot_df.empty else 0
 
         # 北向资金（回测模式下跳过实时API）
-        north_total = 0
+        # 2026-12-08 审查（MED 伪造 0）：原来取不到就 north_total=0 继续打分，
+        # 等于把「数据源挂了」记成「北向零流入」（north_score 正好 60 分）——
+        # 既不中性也不让渡权重，是最坏的一种伪造。改成三态：available 才算，
+        # 拿不到就把 north 权重归零并按剩余权重重新归一（见下方 total_score）。
+        north_total = None
+        north_available = False
         if not is_backtest:
             try:
                 north = self.data_engine.get_north_flow_summary()
-                north_total = north['total'] if north else 0
+                if north and north.get('available') and north.get('total') is not None:
+                    north_total = float(north['total'])
+                    north_available = True
             except Exception as e:
-                # 修复（2026-09-05 审查）：原为静默 pass。北向取 0 会把市场评估往
-                # 弱市方向拉偏，必须留下日志才能发现实盘/回测评估环境被侵蚀。
-                logger.warning(f"北向资金获取失败（市场评估按 0 处理）: {str(e)[:60]}")
+                # 修复（2026-09-05 审查）：原为静默 pass。北向不可用会改变市场评估
+                # 的权重结构，必须留下日志才能发现实盘/回测评估环境被侵蚀。
+                logger.warning(f"北向资金获取失败（权重让渡，不按 0 计）: {str(e)[:60]}")
 
         # 各维度评分（0-100）
         def scale(value, thresholds):
@@ -1266,17 +1286,26 @@ class ShortTermStrategy(BaseStrategy):
         # 读数对总分造成两极化影响：
         #   权重 0.10 → 0.05（释放的 0.05 归还给市场宽度 ad_score）；
         #   极端流出下限 0 分 → 20 分（温和化）。
-        north_score = scale(north_total, [
-            (-999, -80, 20), (-80, -40, 35), (-40, -10, 50),
-            (-10, 10, 60), (10, 40, 80), (40, 999, 100),
-        ])
+        if north_available:
+            north_score = scale(north_total, [
+                (-999, -80, 20), (-80, -40, 35), (-40, -10, 50),
+                (-10, 10, 60), (10, 40, 80), (40, 999, 100),
+            ])
+        else:
+            north_score = None
 
         # 权重和 = 0.35 + 0.25 + 0.20 + 0.15 + 0.05 = 1.00
-        # ad_score 涨跌宽度为双源验证可靠指标，承接北向释放的权重
+        # ad_score 涨跌宽度为双源验证可靠指标，承接北向释放的权重。
+        # 2026-12-08 审查（MED）：北向不可用时不再塞一个假 0 参与加权，而是把
+        # 那 0.05 让渡给其余四项并整体归一 —— 与 scoring_model 的中性让渡同一口径。
+        _w = {'ad': 0.35, 'ud': 0.25, 'median': 0.20, 'hot': 0.15,
+              'north': 0.05 if north_available else 0.0}
+        _wsum = sum(_w.values())
         total_score = (
-            ad_score * 0.35 + ud_score * 0.25 + median_score * 0.20
-            + hot_score * 0.15 + north_score * 0.05
-        )
+            ad_score * _w['ad'] + ud_score * _w['ud'] + median_score * _w['median']
+            + hot_score * _w['hot']
+            + (north_score or 0.0) * _w['north']
+        ) / _wsum
 
         if total_score < 40:
             level = LEVEL_VERY_WEAK
@@ -1294,7 +1323,8 @@ class ShortTermStrategy(BaseStrategy):
         logger.info(f"  市场环境: 涨跌比{ad_ratio:.2f}({advancing}/{declining}) "
                      f"涨停{limit_ups}跌停{limit_downs} "
                      f"中位数涨幅{median_chg:+.2f}% "
-                     f"强势股{hot_count}只 北向{north_total:+.0f}亿")
+                     f"强势股{hot_count}只 北向"
+                     f"{f'{north_total:+.0f}亿' if north_available else '不可用(权重让渡)'}")
 
         return {
             'total': round(total_score, 1),
@@ -1315,11 +1345,16 @@ class ShortTermStrategy(BaseStrategy):
                 'hot_count': hot_count,
                 'north_total': north_total,
                 'north_caliber': 'eastmoney_estimate',  # 东财估算口径，参考值
+                # 2026-12-08 审查（MED）：北向不可用时 north_total/north_score 是
+                # None（不可知），不是 0；下游渲染必须先判 None 再格式化。
+                'north_available': north_available,
+                'weight_denominator': round(_wsum, 4),
                 'ad_score': round(ad_score, 1),
                 'ud_score': round(ud_score, 1),
                 'median_score': round(median_score, 1),
                 'hot_score': round(hot_score, 1),
-                'north_score': round(north_score, 1),
+                'north_score': (round(north_score, 1)
+                                if north_score is not None else None),
             },
         }
 

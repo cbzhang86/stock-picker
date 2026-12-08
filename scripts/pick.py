@@ -4,7 +4,7 @@
 用法：
   python scripts/pick.py pick      [--mode short|long] [--skip-non-trading-day]
   python scripts/pick.py backfill                          # T+1/T+5/T+20 结果回填
-  python scripts/pick.py health                            # 快速门禁（9 项）
+  python scripts/pick.py health                            # 快速门禁（默认 9 通过 / 2 跳过，漂移监控 1 条视数据）
   python scripts/pick.py oos [--start ... --end ...]       # 全量 OOS 诊断（含 daily_ics）
   python scripts/pick.py backtest --start ... --end ... [--ret hold1d]
   python scripts/pick.py prefetch [--limit N] [--dry-run]  # 非交易日配额预取
@@ -42,7 +42,7 @@ def main() -> int:
 
     sub.add_parser('backfill', help='回填 T+1/T+5/T+20 结果')
 
-    sub.add_parser('health', help='快速门禁（9 项断言）')
+    sub.add_parser('health', help='快速门禁（默认 9 通过 / 2 跳过，漂移监控 1 条视数据）')
 
     sp = sub.add_parser('oos', help='全量 OOS 因子诊断')
     sp.add_argument('--start'); sp.add_argument('--end')

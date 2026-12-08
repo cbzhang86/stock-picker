@@ -15,6 +15,7 @@
 参考：daily-stock-analysis StockTrendAnalyzer._generate_signal()
 """
 
+import logging
 import math
 import numbers
 from dataclasses import dataclass, field
@@ -23,6 +24,12 @@ from enum import Enum
 
 import numpy as np
 import pandas as pd
+
+# 2026-12-08 审查（HIGH NameError）：score() 的 try/except 守卫里调用了
+# logger.warning，但本模块从未定义 logger（既没 import logging 也没有
+# logging.getLogger）。一旦真的传入缺 close 列的 K 线，守卫本身会抛
+# NameError: name logger is not defined，把「降级为中性 50」变成「整日评分中断」。
+logger = logging.getLogger(__name__)
 
 
 class TrendStatus(Enum):
@@ -117,9 +124,10 @@ class TechnicalScorer:
             result.total = 50.0
             result.signal = "HOLD"
             return result
+        # 2026-12-08 审查：删掉 high / low 两个局部变量。赋值后全文件从未使用
+        # （六维评分只用 close / volume / 均线），每次评分却要对两列做一次
+        # astype(float) 全列复制：既是无谓开销，也误导读者以为支撑位用了最高最低价。
         volume = df['volume'].astype(float) if 'volume' in df.columns else pd.Series([0] * len(df))
-        high = df['high'].astype(float) if 'high' in df.columns else close
-        low = df['low'].astype(float) if 'low' in df.columns else close
 
         # 计算均线
         ma5 = close.rolling(5).mean()

@@ -131,15 +131,20 @@ def run_production(*, root=ROOT, receipts_dir=DEFAULT_RECEIPTS, logs_dir=DEFAULT
                     raise ValueError(f"没有可交付的本次简报: {payload.get('status')}")
                 if calendar_reference_only and payload.get('status') != 'reference':
                     raise ValueError('过期交易日历只能生成参考简报')
+                # 2026-12-08：这里原来用启动时刻 now 判档，14:46 起跑、14:52 结束的正式
+                # 一次会被判成 pre_schedule_briefing_ready（不计入 successful_receipt，
+                # 下一次调度会以为今天还没成功）。改用完成时刻，且只多取一次时钟。
+                finished = now_fn()
                 outcome = ('pre_schedule_briefing_ready'
-                           if now.time() < time(14, 50) else 'briefing_ready')
+                           if finished.time() < time(14, 50) else 'briefing_ready')
                 final = {**base, 'phase': 'finished', 'outcome': outcome, 'exit_code': 0,
                          'host_status': payload['status'], 'briefing_path': payload.get('briefing_path'),
                          'briefing_sha256': payload.get('briefing_sha256'),
+                         'evidence_status': payload.get('evidence_status'),
                          'reason': ('stale_calendar_reference_only'
                                     if calendar_reference_only else None),
                          'log_path': str(log_path.resolve()),
-                         'finished_at_beijing': now_fn().isoformat()}
+                         'finished_at_beijing': finished.isoformat()}
                 verify_briefing(final)
             else:
                 final = {**base, 'phase': 'finished', 'outcome': 'non_trading_complete', 'exit_code': 0,

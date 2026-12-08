@@ -25,7 +25,11 @@ class DataQualityMonitor:
     """全市场行情快照质量巡检器（每次运行只读，无状态）。"""
 
     # 关键列与允许的缺失率上限（超过即告警）
-    REQUIRED_COLS = ('close', 'pct_chg', 'amount')
+    # 2026-12-08 审查（MED 死常量）：原值是 ('close', 'pct_chg', 'amount')，全仓
+    # 没有任何地方引用它；而 get_all_quotes 的价格列名其实是 price，'close' 只
+    # 出现在 K 线帧里。改成别名形式，让 check_quotes 真正按它校验。
+    REQUIRED_COLS = ('price', 'pct_chg', 'amount')
+    REQUIRED_COL_ALIASES = {'price': ('price', 'close')}
     MAX_MISSING_RATE = 0.05
     # 涨跌幅绝对越界线（30cm 板上限 30% + 容差 1%）
     PCT_ABS_LIMIT = 31.0
@@ -94,8 +98,13 @@ class DataQualityMonitor:
             actual = set(dates.dt.date)
             if any(day not in actual for day in expected):
                 return f"{rec.get('code', '')} 最近20个交易日缺少日线，无法排除停牌或数据缺失"
-            references = pd.to_numeric(bars.get('preclose'), errors='coerce')
-            if (references is None or references.tail(20).isna().any() or
+            # 2026-12-08 审查（MED 崩栈）：列缺失时 pd.to_numeric 返回标量 NaN，
+            # 后面的 .tail(20) 会抛 AttributeError，把「缺列」变成异常而不是原因。
+            if 'preclose' not in bars.columns:
+                return f"{rec.get('code', '')} 最近20个交易日缺少除权参考价"
+            references = pd.to_numeric(bars['preclose'], errors='coerce')
+            if (not isinstance(references, pd.Series) or
+                    references.tail(20).isna().any() or
                     not (references.tail(20) > 0).all()):
                 return f"{rec.get('code', '')} 最近20个交易日缺少除权参考价"
         return None
@@ -268,6 +277,29 @@ class DataQualityMonitor:
         stats = {'total': int(len(quotes_df))}
         df = quotes_df
 
+        # 0. 关键列存在性（2026-12-08 审查：REQUIRED_COLS 此前无人引用，价格列的
+        #    实际列名是 price，而下面第 2 项只认 close —— 那条检查在实盘路径上
+        #    从未执行过）。这里只做存在性 + 价格缺失率；pct_chg / amount 的缺失率
+        #    由下面第 3、4 项按各自阈值报，避免同一件事报两遍。
+        missing_cols = []
+        price_col = None
+        for canonical in self.REQUIRED_COLS:
+            aliases = self.REQUIRED_COL_ALIASES.get(canonical, (canonical,))
+            actual = next((name for name in aliases if name in df.columns), None)
+            if actual is None:
+                missing_cols.append(canonical)
+                continue
+            if canonical == 'price':
+                price_col = actual
+                price_missing = float(pd.to_numeric(df[actual], errors='coerce').isna().mean())
+                stats['price_missing_rate'] = round(price_missing, 4)
+                if price_missing > self.MAX_MISSING_RATE:
+                    result['issues'].append(
+                        f'价格缺失率 {price_missing:.1%} 超阈值 {self.MAX_MISSING_RATE:.0%}')
+        if missing_cols:
+            stats['missing_columns'] = missing_cols
+            result['issues'].append(f'关键列缺失：{missing_cols}')
+
         # 1. 重复代码
         dup = int(df['code'].duplicated().sum()) if 'code' in df.columns else 0
         stats['duplicate_codes'] = dup
@@ -275,8 +307,11 @@ class DataQualityMonitor:
             result['issues'].append(f'重复代码 {dup} 行（拼接/去重异常）')
 
         # 2. 价格非正值
-        if 'close' in df.columns:
-            bad_price = int((pd.to_numeric(df['close'], errors='coerce') <= 0).sum())
+        #    2026-12-08 审查（MED 列名不符）：get_all_quotes / 快照表给的价格列名
+        #    是 price，而这里只认 close —— 实盘巡检的「价格非正值」分支从未真正
+        #    执行过（tests 的 normal 帧同样只有 price）。两个名字都认。
+        if price_col is not None:
+            bad_price = int((pd.to_numeric(df[price_col], errors='coerce') <= 0).sum())
             stats['non_positive_price'] = bad_price
             if bad_price > 0:
                 result['issues'].append(f'价格非正值 {bad_price} 行')
@@ -318,7 +353,11 @@ class DataQualityMonitor:
         # 5. 零成交占比（停牌属正常，但占比异常高说明快照质量问题）
         if 'volume' in df.columns:
             vol = pd.to_numeric(df['volume'], errors='coerce')
-            zero_vol_rate = float((vol <= 0).mean())
+            # 2026-12-08 审查（MED 伪造零成交）：NaN <= 0 恒为 False，原写法把
+            # 「成交量缺失」稀释进分母，量全缺时反而报 0% 零成交。只在有效值上算。
+            measured = vol.dropna()
+            zero_vol_rate = (float((measured <= 0).mean())
+                             if len(measured) else 0.0)
             stats['zero_volume_rate'] = round(zero_vol_rate, 4)
             if zero_vol_rate > 0.20:
                 result['issues'].append(

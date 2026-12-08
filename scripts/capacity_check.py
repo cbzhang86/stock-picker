@@ -154,7 +154,12 @@ def measure_stock(code: str, alloc: float, adv_days: int,
         return {'code': code, 'error': '成交额数据不足'}
 
     adv = sum(amounts) / len(amounts)
-    participation = alloc / adv if adv > 0 else float('inf')
+    # 2026-12-08 审查：adv=0（窗口内成交额全为 0，历史上 prefetch 曾写 0）
+    # 会让 participation=inf，随后 json.dump 写出 Infinity，严格 JSON 解析器拒收。
+    # 与上面「非有限值按缺失剔除」同一契约：给不出参与率就判数据不可用，不写 inf。
+    if not math.isfinite(adv) or adv <= 0:
+        return {'code': code, 'error': '窗口成交额全为 0，无法估算参与率'}
+    participation = alloc / adv
 
     # 日波动率：近窗口收盘价对数收益标准差（无前视，只用已发生数据）
     vol = None

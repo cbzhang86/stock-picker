@@ -72,12 +72,17 @@ class TestKlineGate(unittest.TestCase):
         self.assertNotIn('prewarm', order)
         self.assertIn('日线未补齐', out)
 
-    def test_missing_kline_date_does_not_block(self):
-        # 读不到最后一根日线的日期时（新库/只读失败）不拦：备料继续跑，
-        # 由覆盖率那一道和明天 14:50 的决策自己暴露问题。
-        rc, order, _out = run_afterclose(kline_last='', kline_expected='2026-12-04',
+    def test_missing_kline_date_still_runs_the_other_lines_but_fails(self):
+        """库为空/读不到时两道闸门会同时短路，2026-12-08 前会静默放行。
+
+        现在的口径：其余数据线照常执行（备份、估值、分钟线本身仍有价值），
+        但这一次备料必须判成未完成 —— 否则明天 14:46 拿空库选股而没人知道。
+        """
+        rc, order, out = run_afterclose(kline_last='', kline_expected='2026-12-04',
                                         coverage=None)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
+        self.assertIn('prewarm', order)
+        self.assertIn('无法验证', out)
         self.assertIn('prewarm', order)
 
     def test_low_coverage_fails_and_skips_prewarm(self):

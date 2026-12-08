@@ -81,13 +81,21 @@ def audit_artifacts(db_path, day, intraday_db_path=None):
                       all(source.date() == committed.date() and source <= committed for source in source_times) and
                       oldest_age <= 120
                       else 'outside_window_or_stale')
-            if all(row[2] and row[3] for row in cutoffs):
+            # 2026-12-08 审查（MED 假阳性）：原写法只在「所有行都有回执」时才进分支，
+            # 部分行缺回执就直接留 'missing'（应判 'invalid'）；且 zip 会静默截断，
+            # 行数不一致时仍可能全 True。改为逐条校验 + 显式长度对齐。
+            # 三态语义：一行回执都没有 = missing（证据没落，属未采集）；
+            # 有行缺回执/时点对不上 = invalid（落了但不合格，属真问题）。
+            _has_receipt = [bool(row[2] and row[3]) for row in cutoffs]
+            if cutoffs and any(_has_receipt):
                 evidence = 'invalid'
-                observed = [(datetime.strptime(row[2], '%Y%m%d%H%M%S'), datetime.fromisoformat(row[3]))
-                            for row in cutoffs]
-                if all(received.tzinfo is None and cutoff <= source <= received <= committed
-                       for cutoff, (source, received) in zip(source_times, observed)):
-                    evidence = 'verified'
+                if all(_has_receipt):
+                    observed = [(datetime.strptime(row[2], '%Y%m%d%H%M%S'),
+                                 datetime.fromisoformat(row[3])) for row in cutoffs]
+                    if (len(observed) == len(source_times) and
+                            all(received.tzinfo is None and cutoff <= source <= received <= committed
+                                for cutoff, (source, received) in zip(source_times, observed))):
+                        evidence = 'verified'
     except (ValueError, TypeError, OverflowError):
         pass
     snapshot_evidence = ('not_checked' if intraday_db_path is None

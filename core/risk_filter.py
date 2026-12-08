@@ -74,7 +74,18 @@ class RiskFilter:
             return {'triggered': False, 'ratio': 0.0, 'reason': '查询异常，跳过'}
         if info is None:
             return {'triggered': False, 'ratio': 0.0, 'reason': '无解禁事件'}
-        ratio = info.get('max_ratio', 0.0) or 0.0
+        # 2026-12-08 审查（MED 故障冒充无事件）：data_engine 在源熔断时返回带
+        # unavailable 标记的字典（而不是 None）。这类必须显式标注「未验证」，
+        # 否则健康报告上看不出解禁这一关其实没查。
+        if info.get('unavailable'):
+            return {'triggered': False, 'ratio': None,
+                    'reason': '解禁日历不可用，本项未验证',
+                    'unverified': True}
+        ratio = info.get('max_ratio')
+        if not isinstance(ratio, (int, float)):
+            return {'triggered': False, 'ratio': None,
+                    'reason': '解禁比例缺失，本项未验证', 'unverified': True}
+        ratio = float(ratio)
         if ratio >= 0.5:
             return {
                 'triggered': True,
@@ -135,7 +146,10 @@ class RiskFilter:
         #    10%板→9.8%、20%板→19.6%、30%板→29.4%，接近涨停即视为次日无法以合理价格成交。
         if self.exclude_limit_up:
             pct_chg = _as_float(stock_info.get('pct_chg'), 0.0)
-            code = stock_info.get('code', '')
+            # 2026-12-08 审查（MED 崩栈）：'code' 键存在但值为 None 时
+            # get_board_limit 内 code.startswith 抛 AttributeError，
+            # 整条候选流水线中断（与 2026-09-22 修 name_raw 是同一类问题）。
+            code = str(stock_info.get('code') or '')
             board_limit = self.get_board_limit(code)
             proxy_threshold = board_limit * 0.98
             if pct_chg >= proxy_threshold:
@@ -144,7 +158,7 @@ class RiskFilter:
 
         # 4. 跌停检查（根据板块涨跌幅限制）
         pct_chg_val = _as_float(stock_info.get('pct_chg'), 0.0)
-        code = stock_info.get('code', '')
+        code = str(stock_info.get('code') or '')
         board_limit = self.get_board_limit(code)
         dd_threshold = board_limit * -0.95
         if pct_chg_val <= dd_threshold:

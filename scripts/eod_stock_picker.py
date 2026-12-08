@@ -160,6 +160,8 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
             logger.warning('生产快照不具备正式决策资格（宽松模式，仅记录）: %s',
                            eligibility_reason)
             evidence['evidence_eligibility_blocked'] = str(eligibility_reason)
+            for recommendation in recommendations:
+                recommendation['evidence_status'] = 'not_eligible'
         return recommendations
     except Exception as exc:
         status = recommendations[0].get('data_source_status') if recommendations else None
@@ -167,6 +169,7 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
             logger.error('生产同时间行情证据写入失败（宽松模式，仅记录）: %s', exc)
             for recommendation in recommendations:
                 recommendation['evidence_error'] = str(exc)[:200]
+                recommendation['evidence_status'] = 'write_failed'
             return recommendations
         logger.error('生产同时间行情证据写入失败，正式推荐熔断: %s', exc)
         return [{'skip_reason': '生产快照证据熔断：' + str(exc), 'data_source_status': status}]
@@ -471,8 +474,8 @@ def run_long_term(config: dict) -> list:
     recommendations = strategy.run()
 
     tracker = PredictionTracker()
-    from datetime import date
-    today = date.today().isoformat()
+    from core.trading_calendar import beijing_now
+    today = beijing_now().date().isoformat()
 
     # 非交易日守卫（2026-09-20 审查 P3-1）：short 侧 2026-09-17 已修，long 侧漏改 —
     # 周末手工 --mode long 会把当日快照污染 predictions/factor 库。与 short 侧同口径：
@@ -662,9 +665,13 @@ def _save_report_pair(generator, recommendations, mode, attempt_id, report_text,
     return path, briefing_path
 
 
-def _emit_short_result(status, now, *, report_path=None, briefing_path=None, briefing_text=None, quote_cutoff=None):
+def _emit_short_result(status, now, *, report_path=None, briefing_path=None, briefing_text=None,
+                       quote_cutoff=None, evidence_status=None):
+    # evidence_status：证据链在宽松模式下出问题时，简报本身仍然交付，但这份结果必须
+    # 把「证据不全」带出去。否则上游只看到 status=formal，追不到这条推荐缺什么证据。
     result = {'version': 1, 'status': status, 'date': now.date().isoformat(),
               'completed_at_beijing': now.isoformat(), 'quote_cutoff': quote_cutoff,
+              'evidence_status': evidence_status,
               'report_path': os.path.abspath(report_path) if report_path else None,
               'briefing_path': os.path.abspath(briefing_path) if briefing_path else None,
               'briefing_sha256': hashlib.sha256(briefing_text.encode('utf-8')).hexdigest()
@@ -815,7 +822,7 @@ def main():
                 logger.error('当日报告已存在，本次不覆盖或重复发布')
                 _emit_short_result('no_new_report', beijing_now())
                 return
-            cutoff = recommendations[0]['quote_cutoff']
+            cutoff = recommendations[0].get('quote_cutoff') or '未知'
             universe = recommendations[0].get('universe_description', '未记录')
             universe_id = recommendations[0].get('universe_snapshot_id') or '旧名单来源未完整记录'
             universe_at = recommendations[0].get('universe_observed_at') or '未知'
@@ -902,7 +909,9 @@ def main():
     if args.mode == 'short':
         _emit_short_result('formal' if formal_result else 'reference', completed_at, report_path=path,
                            briefing_path=briefing_path, briefing_text=briefing_text,
-                           quote_cutoff=recommendations[0]['quote_cutoff'] if formal_result else None)
+                           quote_cutoff=(recommendations[0].get('quote_cutoff') if formal_result else None),
+                           evidence_status=(recommendations[0].get('evidence_status')
+                                            if recommendations else None))
     print(f"\n📝 报告已保存: {path}")
     print(f"📊 简报已保存: {briefing_path}")
 
@@ -925,6 +934,7 @@ def main():
     # evidence. Do not produce operational weight proposals from that data.
 
 
+# 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
 def _print_optimizer_report(report: dict):
     """打印优化器报告摘要到控制台"""
     print("\n" + "=" * 55)

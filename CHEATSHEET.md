@@ -181,7 +181,7 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 - `core/trading_calendar.py` — 集中式交易日历（本地缓存+联网刷新）
 - `scripts/pick.py` — 统一 CLI：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
 - `scripts/daily_job.py` — 统一调度（交易日按时间分流：14:45–14:56 尾盘短线选股（定时任务 14:46 起） / 15:05 后盘后备料 / 19:00 后 nightly 补当天 V5 快照；非交易日→预取 + V5 预热，且每天只跑一次，用 `data/run_state/_holiday_job_<日期>.marker` 防重）
-- `scripts/evaluate_all.py` — 回归门禁（10 项；任何代码/权重改动后必跑，`--full` 附带 OOS 面板）
+- `scripts/evaluate_all.py` — 回归门禁（默认 12 条记录：9 通过 / 2 跳过 / 漂移监控 1 条视数据；加 `--full` 再加 OOS 面板 1 条；任何代码/权重改动后必跑）
 - `scripts/verify_v5_isolated.py` — V5 + 全量 + 冒烟的隔离副本发布门禁（`--suite smoke` 只跑 35 项冒烟）
 - `scripts/calibrate_weights.py` — OOS 权重校准（--apply 需人工审批）
 
@@ -198,7 +198,7 @@ python scripts/daily_job.py --time-mode afterclose
 python scripts/daily_job.py --time-mode nightly
 
 # 统一 CLI 入口（2026-09-07）：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
-python scripts/pick.py health          # 快速门禁（10 项）
+python scripts/pick.py health          # 快速门禁（默认 9 通过 / 2 跳过，漂移监控 1 条视数据）
 python scripts/pick.py pick            # 尾盘短线选股（正式交付，交易日自动分流请用 daily_job）
 
 # 统一调度（交易日按时间自动分流：尾盘选股/盘后备料/夜间预热；非交易日→配额预取 + V5 预热，每天一次）

@@ -352,7 +352,11 @@ def _run_suite(
         "name": name,
         "command": command,
         "return_code": return_code,
-        "passed": return_code == 0 and not timed_out,
+        # 2026-12-08 审查（MED 假阳性）：原判定只看退出码，套件一个用例都没跑
+        # （例如发现 0 项测试、导入失败但退出码 0）也会记 passed。
+        # 明确报到 0 个用例视为失败；拿不到计数（None）时保留旧行为。
+        "passed": (return_code == 0 and not timed_out
+                   and test_count != 0),
         "timed_out": timed_out,
         "timeout_seconds": timeout_seconds,
         "test_count": test_count,

@@ -48,12 +48,12 @@ def _symbol(code):
     code = str(code).strip()
     if len(code) != 6 or not code.isascii() or not code.isdigit():
         raise ValueError('证券代码必须是六位数字')
-    # 只认沪深 A 股：6 打头走沪市（含 688/689），0/3/2 打头走深市（含 302）。
-    # 920xxx 是北交所、900xxx 是沪 B、200xxx 是深 B，都不在候选池口径内，
-    # 拼错市场会拿到空数组而被误记成「该票今天没数据」。
+    # 只认沪深 A 股：6 打头走沪市（含 688/689），0/3 打头走深市（302 以 3 开头，
+    # 因此也落在 sz 分支）。920xxx 是北交所、900xxx 是沪 B、200xxx 是深 B，
+    # 都不在候选池口径内；拼错市场会拿到空数组而被误记成「该票今天没数据」。
     if code.startswith('6'):
         return 'sh' + code
-    if code.startswith(('0', '3', '2')):
+    if code.startswith(('0', '3')):
         return 'sz' + code
     raise ValueError('不支持的证券代码前两位: ' + code)
 
@@ -129,7 +129,10 @@ def collect(codes, *, db_path, retrieved_at=None, workers=12, scale=5, datalen=4
             retries=2, get=None, verbose=False):
     """并发采集并落库，返回统计字典（不抛，逐只失败只计数）。"""
     from core.pit_minute_store_v5 import append_minutes
-    retrieved_at = retrieved_at or datetime.now()
+    # 2026-12-08：build_frame 用这个时刻裁掉「还没走完」的最后一根 bar，
+    # 用主机本地钟在非 UTC+8 时会多裁或少裁一根。
+    from core.trading_calendar import beijing_now
+    retrieved_at = retrieved_at or beijing_now().replace(tzinfo=None)
     stats = {'requested': len(codes), 'stored': 0, 'empty': 0, 'failed': 0,
              'bars': 0, 'errors': []}
 

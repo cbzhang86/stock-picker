@@ -198,6 +198,11 @@ def main():
         _sell_overrides['time_stop_days'] = args.sell_days
     if getattr(args, 'sell_stop_mode', None):
         _sell_overrides['stop_mode'] = args.sell_stop_mode
+    # 2026-12-08 审查（MED 静默无效开关）：上面声明了 --atr-mult，但这里从未把它
+    # 写进 _sell_overrides -> 传了也不生效，ATR 乘数网格实验（3.5~6.0 平台期的
+    # 验证）实际一直跑的是 config.yml 的 4.0。补上注入。
+    if getattr(args, 'atr_mult', None) is not None:
+        _sell_overrides['atr_mult'] = args.atr_mult
     if getattr(args, 'position_scaling', None) == 'off':
         # 仓位机制栈总开关（A/B 用）：同时关闭四类仓位缩放
         _buy = full_config.setdefault('buy', {})

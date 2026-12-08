@@ -56,7 +56,15 @@ class TestSinaSymbol(unittest.TestCase):
     def test_prefix(self):
         self.assertEqual(upd.sina_symbol('600000'), 'sh600000')
         self.assertEqual(upd.sina_symbol('000001'), 'sz000001')
-        self.assertEqual(upd.sina_symbol('900901'), 'sh900901')
+        self.assertEqual(upd.sina_symbol('900901'), 'sh900901')  # 沪 B 走 sh
+
+    def test_out_of_scope_codes_are_rejected_not_mislabelled(self):
+        # 2026-12-08：此前「非 6/9 一律 sz」，920xxx（北交所）被拼成 sh920xxx、
+        # 200xxx（深 B）被拼成 sz200xxx，两边都只拿回空数组 —— 空数组既不计
+        # failures 也凑不满 min_codes，最后被误读成「这只票今天没数据」。
+        for code in ('920001', '200001', '430001'):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                upd.sina_symbol(code)
 
 
 class TestCoverageStop(unittest.TestCase):

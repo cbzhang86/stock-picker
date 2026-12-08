@@ -24,6 +24,7 @@ def read_current_briefing(records, reports_dir, *, started_at, finished_at):
         raise ValueError('结果与本次北京时间运行区间不相符')
     status = record.get('status')
     result = {'version': 1, 'date': day.isoformat(), 'status': status, 'checked_at_beijing': finished_at.isoformat(),
+              'evidence_status': record.get('evidence_status'),
               'briefing_path': None, 'briefing_sha256': None, 'briefing_text': None, 'valid_until_beijing': None}
     if status == 'no_new_report':
         if any(record.get(key) is not None for key in ('briefing_path', 'report_path', 'briefing_sha256', 'quote_cutoff')):

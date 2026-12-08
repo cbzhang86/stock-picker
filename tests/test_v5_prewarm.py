@@ -182,3 +182,17 @@ class PrewarmTests(unittest.TestCase):
             self.assertEqual(result['ready'], 1)
             self.assertEqual(result['deep'], 1)
             self.assertTrue(result['cold_start'])
+
+    def test_baostock_symbol_prefixes_match_data_engine(self):
+        # 2026-12-08 审查：逐票通道原先自己写死号段，缺 689 导致沪市 CDR
+        # （689009）永远查不到日线。两边号段必须逐字一致，否则同一只票会在
+        # 缓存层与预热层被拼成不同市场前缀。实测 sh.689009 有数据、sz.689009 空表。
+        from core.data_engine import DataEngine
+        from scripts.prewarm_v5_kline import (BAOSTOCK_SH_PREFIXES,
+                                              baostock_symbol)
+        engine = DataEngine(initialize_legacy=False)
+        self.assertEqual(BAOSTOCK_SH_PREFIXES, engine.SH_PREFIXES)
+        self.assertEqual(baostock_symbol('689009'), 'sh.689009')
+        self.assertEqual(baostock_symbol('302132'), 'sz.302132')
+        for code in ('600000', '688981', '000001', '300750'):
+            self.assertEqual(baostock_symbol(code)[3:], code)

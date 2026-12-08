@@ -255,6 +255,25 @@ def load_daily_samples(db_path: str = None) -> List[Dict]:
             parsed = json.loads(rets) if rets else []
         except Exception:
             parsed = []
-        out.append({'date': d, 'day_ret': float(avg), 'n_rec': int(n or len(parsed)),
-                    'win_rate': float(wr or 0.0), 'rets': parsed})
+        # 2026-12-08 审查（MED 伪 0 / TypeError）：
+        #   · avg 为 NULL 时原 float(avg) 抛 TypeError，整条 load_daily_samples 失败，
+        #     漂移监控直接拿到空列表（看起来像"没有漂移"）；
+        #   · wr 为 NULL 时原 float(wr or 0.0) 变 0.0，监控报"近期胜率 0%"（伪影）。
+        # 现在：能从 rets 复算就复算，复算不了就跳过这一条，绝不用 0 顶替。
+        if avg is None:
+            if parsed:
+                avg = sum(parsed) / len(parsed)
+            else:
+                continue
+        if wr is None:
+            if parsed:
+                wr = sum(1 for x in parsed if x > 0) / len(parsed)
+            else:
+                continue
+        try:
+            out.append({'date': d, 'day_ret': float(avg),
+                        'n_rec': int(n or len(parsed)),
+                        'win_rate': float(wr), 'rets': parsed})
+        except (TypeError, ValueError):
+            continue
     return out

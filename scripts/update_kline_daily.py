@@ -184,8 +184,22 @@ def resolve_codes(path, *, fetch_codes=None):
 
 
 def sina_symbol(code):
-    """裸代码 -> 新浪要求的 sh/sz 前缀形式（6/9 开头为沪市）。"""
-    return ("sh" if code.startswith(("6", "9")) else "sz") + code
+    """裸代码 -> 新浪要求的 sh/sz 前缀形式。
+
+    2026-12-08：此前"非 6/9 一律 sz"，920xxx（北交所）会被拼成 sh920xxx、
+    200xxx（深 B）会被拼成 sz200xxx，两边都只会拿回空数组——空数组既不计入
+    failures，也凑不满 min_codes 的判据，最后被读成「这只票今天没数据」。
+    6/9 开头是沪市（9 是沪 B，例 900901），0/3 开头是深市；其余直接拒绝，
+    由调用方按失败计数处理。
+    """
+    code = str(code).strip()
+    if code.startswith("920"):
+        raise ValueError("不在沪深 A 股口径内: %s" % code)
+    if code.startswith(("6", "9")):
+        return "sh" + code
+    if code.startswith(("0", "3")):
+        return "sz" + code
+    raise ValueError("不在沪深 A 股口径内: %s" % code)
 
 
 def _coverage_reached(day, target):
@@ -343,8 +357,11 @@ def update(target_date=None, *, path=KLINE_DB, source="sina", max_days=MAX_BACKF
            fetch_bulk=None, datalen=8, min_codes=MIN_CODES,
            stop_codes=COVERAGE_STOP_CODES):
     """把缓存补齐到 target_date（默认今天）。返回回执 dict。"""
-    target = target_date or date.today()
-    receipt = {"started_at": datetime.now().isoformat(timespec="seconds"),
+    from core.trading_calendar import beijing_now
+    # 2026-12-08：默认目标日与回执时间都用北京时间，避免主机时区不是 UTC+8 时
+    # 把「今天」算成前一天（回执里的 target_date 会与库里的真实日期错开）。
+    target = target_date or beijing_now().date()
+    receipt = {"started_at": beijing_now().replace(tzinfo=None).isoformat(timespec="seconds"),
                "target_date": target.isoformat(), "source": source,
                "db": os.path.relpath(path, ROOT).replace(os.sep, "/"),
                "dry_run": bool(dry_run), "success": False,
@@ -424,7 +441,7 @@ def update(target_date=None, *, path=KLINE_DB, source="sina", max_days=MAX_BACKF
             payload = fetcher(todo)
             for day in wanted:
                 rows = payload.get(day) or []
-                if len(rows) < MIN_CODES:
+                if len(rows) < min_codes:
                     raise RuntimeError("BaoStock 全市场日线覆盖不足: %s %d 行"
                                        % (day, len(rows)))
                 receipt["rows"] += len(rows)

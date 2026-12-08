@@ -293,8 +293,10 @@ def main(argv=None):
 
     # 文本报告
     print(f"[sp] 区间口径: {res['freq']}  | 实际生效: {res['start']} ~ {res['end']}（闭区间，含首尾整天）")
+    # 2026-12-08 审查修：表头的市场列原为普通字符串字面量（缺 f 前缀），
+    # 传 --market 时会原样打印出 {'市场%':>10} 而非列名，与下方数据行错位。
     print(f"{'区间':<10}{'笔数':>6}{'pnl':>10}{'均收益%':>10}{'胜率%':>8}"
-          + ("{'市场%':>10}" if any(r['market_pct'] is not None for r in res['rows']) else ""))
+          + (f"{'市场%':>10}" if any(r['market_pct'] is not None for r in res['rows']) else ""))
     for r in res['rows']:
         line = f"{r['period']:<10}{r['n']:>6}{r['pnl']:>10.2f}{r['ret_pct']:>10.2f}{r['win_rate']:>8.1f}"
         if r['market_pct'] is not None:

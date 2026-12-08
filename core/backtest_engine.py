@@ -312,7 +312,12 @@ class BacktestEngine:
             sharpe_ratio=pf['sharpe_ratio'],
             benchmark_return=base_result.benchmark_return,
             strategy_return=pf['total_return'],
-            excess_return=round(pf['total_return'] - base_result.benchmark_return, 2),
+            # 2026-12-08：基准取不到时 base_result.excess_return 为 None，不能再算一次
+            # （否则又变成策略收益冒充超额）。直接沿用 _calculate_results 的结论。
+            excess_return=(base_result.excess_return
+                           if base_result.excess_return is not None
+                           else (round(pf['total_return'] - base_result.benchmark_return, 2)
+                                 if base_result.benchmark_return is not None else None)),
             monthly_returns=pf['monthly_returns'],
             equity_curve=pf['equity_curve'],
             factor_performance=base_result.factor_performance,
@@ -432,6 +437,7 @@ class BacktestEngine:
         cf_lookup = factor_data.get('capital_flow', {})   # {(date, code): value}
         nf_lookup = factor_data.get('north_flow', {})     # {(date, code): value}
         hot_lookup = factor_data.get('hot_stocks', set())  # set of (date, code)
+        val_lookup = factor_data.get('valuation', {})      # {(date, code): pe/pb/circ_mv}
         # 2026-09-17：把热点历史暴露给 run()——此前回测模式下 short_term 无条件清空
         # 热点，hot_theme（权重 0.50）恒中性 → 回测 0 交易 + 该因子从未被回测验证。
         # hot_stocks 历史已于 2026-09-17 回填（2024-01 起 658 天），可以接管。
@@ -464,6 +470,17 @@ class BacktestEngine:
                 cf_val = cf_lookup.get((date_str, code_str))
                 nf_val = nf_lookup.get((date_str, code_str))
                 is_hot = (date_str, code_str) in hot_lookup
+                _val = val_lookup.get((date_str, code_str)) or {}
+                _pe = _val.get('pe')
+                _pb = _val.get('pb')
+                # 换手率 = 成交量(股)/流通股本 —— 用成交额/流通市值等价推算
+                _circ = _val.get('circ_mv')
+                _turnover = None
+                try:
+                    if _circ and float(_circ) > 0:
+                        _turnover = round(float(r.get('amount', 0)) / float(_circ) * 100, 2)
+                except (TypeError, ValueError):
+                    _turnover = None
 
                 row = {
                     'code': code_str,
@@ -471,15 +488,16 @@ class BacktestEngine:
                     'price': float(r['close']),
                     'pct_chg': round(pct_chg, 2),
                     'amount': float(r.get('amount', 0)),
-                    'turnover': 0.0,
+                    # 2026-12-08：原为写死的 0.0 → 换手率分档恒落最低档（伪影）
+                    'turnover': _turnover,
                     'volume_ratio': round(self._calc_volume_ratio(kline, idx), 2),
                     'volume': float(r.get('volume', 0)),
                     # P4（2026-09-18）：当日最高/最低——尾盘急拉过滤（close_pos）用，
                     # 与实盘 quotes 的 high/low 字段对齐
                     'high': float(r['high']) if r.get('high') is not None else None,
                     'low': float(r['low']) if r.get('low') is not None else None,
-                    'pe': None,
-                    'pb': None,
+                    'pe': _pe,
+                    'pb': _pb,
                     'name_raw': name_map.get(code_str, ''),
                 }
 
@@ -509,6 +527,10 @@ class BacktestEngine:
             'north_flow': {},
             'hot_stocks': set(),
             'dragon_tiger': {},   # {(date, code): dict} — 2026-09-05 新增
+            # 2026-12-08 审查（MED 伪 0）：快照原把 turnover/pe/pb 写死成 0.0/None，
+            # 导致 turnover 在筛选里恒落最低档、换手率异常检查永不触发。
+            # 从 factor_daily.valuation_snapshot 取真值（2026-09-18 起有）。
+            'valuation': {},      # {(date, code): {'pe','pb','circ_mv'}}
         }
         if not os.path.exists(factor_db):
             return result
@@ -554,6 +576,18 @@ class BacktestEngine:
                     }
             except sqlite3.Error:
                 pass  # 旧库无该列时静默跳过，不阻断回测
+
+            # 估值/流通市值（换手率由此推算：成交额 / 流通市值）
+            try:
+                for row in conn.execute(
+                    "SELECT date, code, pe, pb, circ_mv FROM valuation_snapshot "
+                    "WHERE date>=? AND date<=?", (start_date, end_date)
+                ):
+                    result['valuation'][(row[0], row[1])] = {
+                        'pe': row[2], 'pb': row[3], 'circ_mv': row[4],
+                    }
+            except sqlite3.Error:
+                pass
         except Exception as e:
             logger.warning(f"因子仓库加载失败: {e}")
         finally:
@@ -564,8 +598,10 @@ class BacktestEngine:
         nf = len(result['north_flow'])
         hs = len(result['hot_stocks'])
         dt = len(result['dragon_tiger'])
-        if cf or nf or hs or dt:
-            logger.info(f"因子仓库加载: 资金流{cf}条, 北向{nf}条, 热点{hs}条, 龙虎榜{dt}条")
+        va = len(result['valuation'])
+        if cf or nf or hs or dt or va:
+            logger.info(f"因子仓库加载: 资金流{cf}条, 北向{nf}条, 热点{hs}条, "
+                        f"龙虎榜{dt}条, 估值{va}条")
 
         return result
 
@@ -679,11 +715,23 @@ class BacktestEngine:
         except (TypeError, ValueError):
             _tp = 0.0
         tp_price = fill_price * (1 + _tp) if _tp > 0 else float('inf')
+        # 2026-12-08 审查（MED 崩栈）：上面 _tp 有 try/except，而 stop_loss 没有——
+        # atr 模式下 ATR 算不出来时 stop_price_abs 为 None 会回落到这里，配置写
+        # stop_loss: null 就在「止损」这条最关键的路径上抛 TypeError。同口径兜底。
+        try:
+            _sl = float(stop_loss) if stop_loss is not None else -0.02
+        except (TypeError, ValueError):
+            _sl = -0.02
         sl_price = stop_price_abs if stop_price_abs is not None \
-            else fill_price * (1 + stop_loss)
+            else fill_price * (1 + _sl)
+        # 2026-12-08 审查（MED 崩栈）：max_hold_days 传入 None 时 int(None) 抛异常。
+        try:
+            _max_hold = int(max_hold_days)
+        except (TypeError, ValueError):
+            _max_hold = 3
 
         # 退出窗口：entry_idx+1 .. entry_idx+max_hold_days（含时间止损日）
-        last_idx = min(entry_idx + max(1, int(max_hold_days)), n - 1)
+        last_idx = min(entry_idx + max(1, _max_hold), n - 1)
         if last_idx <= entry_idx:
             return None, None, 'no_data'
 
@@ -836,7 +884,6 @@ class BacktestEngine:
             return self._locate_tn_rows_fallback(kline, buy_date)
 
     @staticmethod
-    @staticmethod
     def _entry_row_index(kline: pd.DataFrame, buy_date: str):
         """买入行 = kline 中日期 >= buy_date 的第一行。
 
@@ -969,9 +1016,20 @@ class BacktestEngine:
             # P2-N：ATR 自适应止损（stop_mode='atr'），止损宽度 = max(atr_mult×ATR, 固定距离)
             stop_abs = None
             if self.sell_config.get('stop_mode', 'fixed') == 'atr':
-                atr = self._atr_from_kline(kline, entry_idx)
+                # 2026-12-08 审查（HIGH 未来函数）：entry_idx 是买入日（T+1）那一行，
+                # _atr_from_kline 的窗口含 upto 这一行 → 用「买入当天」的高/低/收
+                # 算出止损宽度，而止损是在买入当天盘后就已确定、次日才开始判定。
+                # 与组合路径（:1444 传 row_i-1）同源，这里传 entry_idx-1（决策日 T）。
+                atr = self._atr_from_kline(kline, entry_idx - 1)
                 if atr is not None:
-                    mult = self.sell_config.get('atr_mult', 1.0)
+                    # 2026-12-08 审查（配置崩栈）：atr_mult 写成 null 时
+                    # None * atr 直接 TypeError，整轮回测崩在这里（止损宽度
+                    # 是最关键路径）。与 _simulate_portfolio / scoring_model
+                    # 的 atr_mult 读点同类，统一 try/except 兜底。
+                    try:
+                        mult = float(self.sell_config.get('atr_mult', 1.0))
+                    except (TypeError, ValueError):
+                        mult = 1.0
                     # 2026-12-07：ATR 模式 = 纯 ATR 距离 fill - mult×ATR14。
                     # 旧实现 min(固定价, ATR 价) 会让 ATR 宽止损永远被固定 −2% 压住，
                     # 实际等于从未启用（实测 _m45/_m62：必须删掉 min 才拿到 +18%~+30%）。
@@ -1038,11 +1096,14 @@ class BacktestEngine:
         primary_code = next((c for c, v in benchmarks.items() if v is not None), None)
         benchmark_return = benchmarks.get(primary_code) if primary_code else None
         benchmark_available = benchmark_return is not None
+        # 2026-12-08 审查（HIGH 伪数）：原实现把取不到基准退化成 0.0，再算
+        # 超额 = 策略收益 − 0 = 策略收益，报告层又原样渲染成「沪深300 +0.00% /
+        # 超额 +X%」——看上去像真的跑赢了指数。改为基准缺失时不给数字。
+        excess_return = None
         if benchmark_return is None:
-            benchmark_return = 0.0
-
-        # 超额收益（仅在基准可用时才有意义）
-        excess_return = strategy_return - benchmark_return
+            benchmark_return = None
+        else:
+            excess_return = strategy_return - benchmark_return
 
         # T+5 统计
         t5_valid = [r for r in trade_returns_t5 if r is not None]
@@ -1084,9 +1145,10 @@ class BacktestEngine:
             max_loss_t1=round(max_loss, 2),
             max_drawdown=round(max_dd, 2),
             sharpe_ratio=round(sharpe, 2),
-            benchmark_return=round(benchmark_return, 2),
+            benchmark_return=(round(benchmark_return, 2)
+                              if benchmark_return is not None else None),
             strategy_return=round(strategy_return, 2),
-            excess_return=round(excess_return, 2),
+            excess_return=round(excess_return, 2) if excess_return is not None else None,
             benchmarks=benchmarks,
             monthly_returns=monthly_returns,
             factor_performance=factor_performance,
@@ -1150,14 +1212,26 @@ class BacktestEngine:
             tp = float(self.sell_config.get('take_profit', 0.02) or 0.0)
         except (TypeError, ValueError):
             tp = 0.0
-        sl = float(self.sell_config.get('stop_loss', -0.02))
-        max_hold = max(1, int(self.sell_config.get('time_stop_days', 3)))
+        # 2026-12-08 审查（MED 崩栈，与 scoring_model:507 同类）：配置写
+        # stop_loss: null / time_stop_days: null 时 float(None)/int(None) 直接抛
+        # TypeError，整轮回测中断。策略侧已按同口径兜底，这里补齐。
+        try:
+            sl = float(self.sell_config.get('stop_loss', -0.02))
+        except (TypeError, ValueError):
+            sl = -0.02
+        try:
+            max_hold = max(1, int(self.sell_config.get('time_stop_days', 3)))
+        except (TypeError, ValueError):
+            max_hold = 3
         # 2026-09-17：原 close_t0_fill（配置为 close_t0 时的填充标志）已随 close_t0 买入
         # 分支移除而删除；close_t0 分支为死代码+杠杆 bug，且错传滑点入参。
         # 现仅 open_t1 一种有效成交口径（见 __init__ 注释），pending_buys 一律在次日开盘处理。
         # P2-N：ATR 自适应止损开关（默认 fixed 保持历史行为）
         atr_mode = (self.sell_config.get('stop_mode', 'fixed') == 'atr')
-        atr_mult = float(self.sell_config.get('atr_mult', 1.0))
+        try:
+            atr_mult = float(self.sell_config.get('atr_mult', 1.0))
+        except (TypeError, ValueError):
+            atr_mult = 1.0
         if atr_mode:
             # 2026-09-22 更新（剩余项 #1）：K 线拉取窗口已前移 30 个自然日
             # （≈20 个交易日），`_atr_from_kline` 的 `upto_idx >= 14` 现在可以满足
@@ -1396,7 +1470,12 @@ class BacktestEngine:
                 # 不再与固定止损价取 min（旧写法让 ATR 永远被 −2% 压住 = 等于没启用）。
                 sl_price = fill * (1 + sl)
                 if atr_mode:
-                    atr = self._atr_from_kline(klines[pos['key']], row_i)
+                    # 2026-12-08 审查（HIGH 未来函数）：原传 row_i，_atr_from_kline 的窗口
+                    # 是 iloc[upto-14 : upto+1] **含 upto 这一行**——等于用当日高/低/收
+                    # 算出来的 ATR 决定当日盘中止损，收盘后才知道的波动幅度参与了盘中的
+                    # 判定。逐笔路径（:1008）同样已改传 entry_idx-1，两套实现同源，
+                    # 所以传 row_i - 1（只用昨日及更早）。
+                    atr = self._atr_from_kline(klines[pos['key']], row_i - 1)
                     if atr is not None:
                         sl_price = fill - atr_mult * atr
                 exit_price, reason = None, None
@@ -1503,6 +1582,10 @@ class BacktestEngine:
             'sharpe_ratio': 0.0,
             'monthly_returns': [],
             'trade_details': [],
+            # 2026-12-08 审查（LOW）：正常路径有这两个键，空结果分支缺 → 下游按
+            # 正常结构读时会 KeyError。补齐，让两条路径的结构一致。
+            'daily_return_days': 0,
+            'open_positions': 0,
         }
 
     def _calc_monthly_portfolio_returns(self, trade_details: List[Dict]) -> List[Dict]:
@@ -1515,7 +1598,9 @@ class BacktestEngine:
         month_start_capital = {}
         prev_month = None
         for td in sorted_trades:
-            month = td['date'][:7]
+            # 2026-12-08 审查（MED 归月错位）：td['date'] 是**决策日**，exit_date 才是
+            # 平仓日。跨月持仓的盈亏全记进开仓月，月度曲线整体前移。改为按平仓月。
+            month = str(td.get('exit_date') or td['date'])[:7]
             if month != prev_month:
                 month_start_capital[month] = current_capital
                 prev_month = month
@@ -1523,7 +1608,7 @@ class BacktestEngine:
             current_capital += td.get('pnl', 0)
 
         for td in sorted_trades:
-            month = td['date'][:7]
+            month = str(td.get('exit_date') or td['date'])[:7]
             if month not in monthly:
                 monthly[month] = {'pnls': [], 'trades': 0}
             monthly[month]['pnls'].append(td.get('pnl', 0))
@@ -1614,7 +1699,13 @@ class BacktestEngine:
         """
         # 收集每条记录的因子原始分 + 收益
         # （2026-09-06 审查）预建 (code, date) -> record 索引，替代循环内 next() 线性扫描
-        rec_index = {(r['code'], r['date']): r for r in records}
+        # 2026-12-08 审查（MED 静默覆盖）：原字典推导在同一 (code, date) 有多条记录时
+        # 只留最后一条 —— 若最后一条恰好没带 factor_breakdown，该笔交易的因子归因
+        # 就被静默丢弃，IC 样本凭空变少却没有任何提示。改成保留列表，取第一条带
+        # breakdown 的；都没有才回退首条。
+        rec_index: Dict[tuple, List[Dict]] = {}
+        for _r in records:
+            rec_index.setdefault((_r['code'], _r['date']), []).append(_r)
         rows = []
         for td in trade_details:
             score = td.get('return_t1', None)
@@ -1623,9 +1714,10 @@ class BacktestEngine:
 
             # 找到对应 records 条目获取 factor_breakdown
             # 修复（2026-09-06 审查）：原用 next() 线性扫描 O(n²)，改字典索引 O(1)
-            rec = rec_index.get((td['code'], td['date']))
-            if not rec:
+            _cands = rec_index.get((td['code'], td['date']))
+            if not _cands:
                 continue
+            rec = next((c for c in _cands if c.get('factor_breakdown')), _cands[0])
 
             breakdown = rec.get('factor_breakdown', {})
             factor_scores = {}

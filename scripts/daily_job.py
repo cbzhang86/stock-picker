@@ -474,13 +474,16 @@ def _prepare_audit_chain_env(now=None) -> dict:
                              or os.path.join(cache_dir, 'tail_shadow_v5.db'),
         'V5_MODEL_SHADOW_DB': os.environ.get('V5_MODEL_SHADOW_DB')
                               or os.path.join(cache_dir, 'model_shadow_v5.db'),
-        'V5_EVIDENCE_STRICT': '0',
+        # 2026-12-08：只在上游没给时补默认值。此前无条件写 '0'，把上游明确要求的
+        # 严格模式覆盖成了宽松模式，与 docstring「不设这个变量即严格」自相矛盾。
+        'V5_EVIDENCE_STRICT': os.environ.get('V5_EVIDENCE_STRICT') or '0',
     }
     challenger = os.path.join(PROJECT_ROOT, 'references',
                               'v5_elastic_net_proxy_artifact_20261204.json')
     if os.path.exists(challenger):
         injected['V5_MODEL_CHALLENGER_ARTIFACT'] = challenger
-    logger.info('证据链已启用（宽松模式）: run_id=%s', run_id)
+    strict = (injected.get('V5_EVIDENCE_STRICT') or '0') != '0'
+    logger.info('证据链已启用（%s模式）: run_id=%s', '严格' if strict else '宽松', run_id)
     return injected
 
 
@@ -572,7 +575,17 @@ def _run_after_close_picks(*, host_briefing=False) -> int:
     # 明天 14:50 的决策只吃这个库的完整日线，补不齐就等于拿上周的截面选股。
     kline_rc, kline_last = _refresh_kline_cache()
     kline_expected = _expected_kline_date()
-    if kline_last and kline_last < kline_expected:
+    # 2026-12-08：库为空/读不到时 kline_last 是空串，此前 `kline_last and ...` 直接短路，
+    # 覆盖率那一道也因为 day 未知返回 None 而短路 —— 两道闸门同时失效、一路 return 0，
+    # 日志只说「已补到」。其余数据线照旧执行（备份/估值/分钟线本身仍有价值），
+    # 但这一次备料必须判成未完成，否则明天 14:46 会拿空库选股而没人知道。
+    kline_unverified = not kline_last
+    if kline_unverified:
+        logger.error(f'日线库读不到最新日期（补齐退出码 {kline_rc}）：'
+                     f'{kline_expected} 是否补齐无法验证')
+        print(f'[盘后备料] 警告：日线库为空或不可读，无法验证 {kline_expected} 是否补齐；'
+              f'其余数据线照常执行，本次备料判为未完成。', flush=True)
+    elif kline_last < kline_expected:
         logger.error(f'日线未补齐：最新 {kline_last} 落后于应覆盖 {kline_expected}'
                      f'（补齐退出码 {kline_rc}）→ 备料失败')
         print(f'[盘后备料] 日线未补齐（最新 {kline_last} < 应覆盖 {kline_expected}）。',
@@ -607,7 +620,7 @@ def _run_after_close_picks(*, host_briefing=False) -> int:
     # 最后补 v5 日线快照（阶段 0.1）：日期与覆盖率都已达标，这里是数据积累，
     # 失败只 warning —— 快照落后一天不该把备料判成失败。
     _refresh_v5_prewarm()
-    return 0
+    return 1 if kline_unverified else 0
 
 
 # ---- T10（2026-09-17）：周日全市场 K 线预取调度 ----
@@ -1144,7 +1157,7 @@ def main() -> int:
 
     # 月度滚动复检（2026-09-18 P5③）：每月 1 日执行 IC 趋势检测 + 降权提案。
     # 开关 maintenance.monthly_review（默认开）。失败不影响主任务退出码。
-    if datetime.now().day == 1 and _maintenance_flag('monthly_review', True):
+    if _beijing_now().day == 1 and _maintenance_flag('monthly_review', True):
         logger.info("每月 1 日 → IC 月度滚动复检（降权提案，只读不自动改权重）")
         mrc = _run('monthly_review.py')
         if mrc != 0:

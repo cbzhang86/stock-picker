@@ -296,6 +296,11 @@ def _drift_gate():
                      f"{v} — {r.get('note', '')[:170]}")
 
 
+# 2026-12-08 审查（MED 死代码）：_drift_gate 自 2026-09-23 定义起从未被调用，
+# 「绩效漂移可见」这层保护一直没生效（drift_latest.json 写了但没进门禁汇总）。
+# 注意必须放在 def 之后——本文件是顺序执行的脚本，定义前调用会 NameError。
+_drift_gate()
+
 
 print()
 print(f"门禁结果: {len(PASS)} 通过 / {len(FAIL)} 失败"

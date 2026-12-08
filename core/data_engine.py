@@ -426,8 +426,12 @@ class DataEngine:
                 age = (_dt.now() - _dt.strptime(row[1][:19], '%Y-%m-%d %H:%M:%S')).days
                 if age <= max_age_days:
                     return json.loads(row[0])
-        except Exception:
-            pass
+        except Exception as exc:
+            # 2026-12-08 审查（MED 静默吞异常）：原为裸 pass。预取缓存读不出来时
+            # 调用方只会看到 None（等价于「缓存没命中」），于是静默改走实时接口：
+            # 缓存库损坏/表不存在会一直没有任何日志。降级但不是无声降级。
+            logger.warning('东财预取缓存读取失败 table=%s code=%s: %s',
+                           table, code, str(exc)[:100])
         return None
 
     def _write_eastmoney_prefetch(self, table: str, code: str, data: dict):
@@ -590,12 +594,23 @@ class DataEngine:
             import sqlite3
             conn = sqlite3.connect(self._kline_cache_path)
             rows = []
+            # 2026-12-08 审查（MED 伪造 0）：原用 row.get('open', 0) 兜底。pandas 的
+            # Series.get 在列不存在时返回默认值，等于把「这一列压根没取到」写成
+            # 0 元 / 0 股落库，之后读缓存的人无从区分。缺列/空值一律落 NULL。
             for _, row in df.iterrows():
+                def _num(field, _row=row):
+                    value = _row.get(field)
+                    try:
+                        value = float(value)
+                    except (TypeError, ValueError):
+                        return None
+                    return value if math.isfinite(value) else None
+                _date = row['date']
                 rows.append((
                     code,
-                    row['date'].strftime('%Y-%m-%d') if hasattr(row['date'], 'strftime') else str(row['date']),
-                    row.get('open', 0), row.get('high', 0), row.get('low', 0),
-                    row.get('close', 0), row.get('volume', 0), row.get('amount', 0),
+                    _date.strftime('%Y-%m-%d') if hasattr(_date, 'strftime') else str(_date),
+                    _num('open'), _num('high'), _num('low'),
+                    _num('close'), _num('volume'), _num('amount'),
                 ))
             conn.executemany(
                 "INSERT OR REPLACE INTO kline_cache (code,date,open,high,low,close,volume,amount) "
@@ -768,12 +783,19 @@ class DataEngine:
             cached = self._read_codes_cache()
             if cached:
                 self._all_codes = cached
+                # 当日缓存才走到这里（_read_codes_cache 默认按当天日期校验），
+                # 就新鲜度而言不算过期数据，stale 保持 False。
                 self._universe_stale = False
                 # 当日缓存里带着采集时间就能还原成可追溯快照（2026-12-07 加）。
                 # 超过 30 分钟或字段缺失一律返回 None，照旧熔断——不编造时点。
+                # 2026-12-08 审查（MED 降级不可见）：原实现只静默跳过 provenance，
+                # 不可追溯时下游 universe_provenance_reason 会熔断但日志里查不到
+                # 原因。补一条告警，让「当日缓存但不可追溯」这件事可被定位。
                 provenance = self._codes_cache_provenance()
                 if provenance:
                     self._universe_provenance = provenance
+                else:
+                    logger.warning('股票池当日缓存缺少可追溯快照（observed_at 缺失或超 30 分钟），下游将按来源不可追溯熔断')
                 self._update_source_status('akshare_codes', True)
                 return cached
 
@@ -955,6 +977,9 @@ class DataEngine:
             if not status['available']:
                 status['available'] = True
                 status['last_error'] = None
+                # 2026-12-08 审查（MED 残留）：degraded 是 available=True 时的
+                # 附加标记，恢复必须一并清掉，否则「降级」永远挂在健康表上。
+                status['degraded'] = False
                 logger.info(f"数据源自动恢复: {status.get('label', name)}")
 
     # ── ASHareHub 配额管理（跨进程共享 + 线程安全 + 原子账本） ──────────
@@ -1325,7 +1350,10 @@ class DataEngine:
         self._recover_sources()
         cache_key = f"quotes_{datetime.now().strftime('%Y-%m-%d_%H:%M')}"
         if cache_key in self.cache:
-            return self.cache[cache_key]
+            # 2026-12-08 审查（MED 共享可变）：写入处（:1470 冷路径与模块级缓存
+            # 命中路径）都返回副本，只有这里把缓存对象直接交出去 —— 调用方改一列
+            # 就会污染同分钟的其他调用。统一返回副本。
+            return self.cache[cache_key].copy()
         # 模块级二级缓存（跨 DataEngine 实例共享，见下方写入处说明）
         if cache_key in _QUOTES_CACHE:
             cached_df = _QUOTES_CACHE[cache_key]
@@ -1440,7 +1468,18 @@ class DataEngine:
                 logger.info(f"  行情进度: {min(100, (i+batch_size)*100//total)}% ({len(results)}只)")
 
         if not results:
-            return pd.DataFrame()
+            # 2026-12-08 审查（MED 元数据丢失）：空帧也要带 attrs，否则下游
+            # universe_provenance_reason / 证据链拿到的是「没有任何来源说明的
+            # 空表」，无法区分「全市场一只都没取到」与「根本没调用」。
+            _empty = pd.DataFrame()
+            _empty.attrs['expected_codes'] = total
+            _empty.attrs['universe_stale'] = getattr(self, '_universe_stale', None)
+            _prov = getattr(self, '_universe_provenance', None)
+            if _prov:
+                _empty.attrs['universe_snapshot_id'] = _prov['snapshot_id']
+                _empty.attrs['universe_observed_at'] = _prov['observed_at'].isoformat()
+                _empty.attrs['universe_source'] = _prov['source']
+            return _empty
         df = pd.DataFrame(results)
         df.attrs['expected_codes'] = total
         df.attrs['universe_stale'] = getattr(self, '_universe_stale', None)
@@ -1461,7 +1500,20 @@ class DataEngine:
         # 被拉取两次（各约 7s）。改为模块级二级缓存（同样按分钟失效，
         # 数据陈旧 ≤1 分钟，与单实例行为一致）
         _QUOTES_CACHE[cache_key] = df
-        self._update_source_status('tencent_quote', True)
+        # 2026-12-08 审查（HIGH 溯源失真）：把「这一帧到底由谁供数」挂在 attrs 上，
+        # 让 collect_intraday_quotes 之类落库方能如实记录来源，而不是一律写
+        # tencent_quote（新浪那几批没有量比/换手/PE/PB，事后无从解释）。
+        df.attrs['provider_mix'] = ('sina_quote' if sina_batches and sina_batches * batch_size >= len(results)
+                                    else ('mixed' if sina_batches else 'tencent_quote'))
+        if sina_batches:
+            # 2026-12-08 审查（HIGH 误报主源正常）：原实现在这里无条件登记
+            # tencent_quote 成功，即使整批都由新浪备用源补回，健康表上看不出
+            # 「今天是备用源在供数、量比/换手/估值全缺」。改为降级登记。
+            self._update_source_status(
+                'tencent_quote', True,
+                '降级: %d 批由新浪备用源补回' % sina_batches)
+        else:
+            self._update_source_status('tencent_quote', True)
         if sina_batches:
             # 有批次走了备用源：行情仍然可用，但要让人知道「这一天不是单源」。
             logger.warning(f"全市场行情: {len(df)} 只股票（其中 {sina_batches} 批来自新浪备用源，缺量比/换手/估值字段）")
@@ -1571,10 +1623,18 @@ class DataEngine:
             from core.v5_kline_cache import SOURCE_UNITS
             volume_unit, amount_unit = SOURCE_UNITS.get(
                 source, ('source_native_unknown', 'source_native_unknown'))
+            # 2026-12-08 审查（MED 缺键）：data_quality_monitor 要求
+            # v5_provenance['return_reference'] == 'provider_preclose' 才算可验证，
+            # 这里原来根本没写这个键 → 冷路径拿到的 K 线永远「不可验证」。
+            # 与 core/v5_kline_cache.py:174 同一判据：preclose 齐全才是供应商原始值。
+            _has_preclose = ('preclose' in frame.columns and
+                             pd.to_numeric(frame['preclose'], errors='coerce').notna().all())
             frame.attrs['v5_provenance'] = {'source': source,
                 'retrieved_at': observed.isoformat(), 'adjustment': 'none',
                 'required_date': required.isoformat(), 'snapshot_id': snapshot_id,
-                'volume_unit': volume_unit, 'amount_unit': amount_unit}
+                'volume_unit': volume_unit, 'amount_unit': amount_unit,
+                'return_reference': ('provider_preclose' if _has_preclose
+                                     else 'unverified_previous_row_close')}
             return frame
 
         def bounded(frame):
@@ -1705,18 +1765,29 @@ class DataEngine:
             if login.error_code != '0':
                 raise RuntimeError(f'BaoStock 登录失败：{login.error_msg}')
             logged_in = True
+            # 2026-12-08 审查（HIGH 除权参考价）：四个日线源里只有 baostock 原生提供
+            # preclose，此前查询列把它漏掉了 → 冷路径永远写
+            # return_reference=unverified_previous_row_close，而
+            # data_quality_monitor.recommendation_kline_reason 要求
+            # provider_preclose 才算可验证 → 尾盘 require_provenance 的推荐
+            # 100% 被判「不可验证」。补上这一列是唯一能自证的口径。
             rs = bs.query_history_k_data_plus(
-                bs_code, 'date,open,high,low,close,volume,amount',
+                bs_code, 'date,open,high,low,close,volume,amount,preclose',
                 start_date=start_date, end_date=end_date,
                 frequency='d', adjustflag=adjustflag)
             data = read_complete_rows(rs)
 
             if data:
                 df = pd.DataFrame(data, columns=['date', 'open', 'high', 'low',
-                                                  'close', 'volume', 'amount'])
+                                                  'close', 'volume', 'amount',
+                                                  'preclose'])
                 df['date'] = pd.to_datetime(df['date'])
-                for c in ['open', 'high', 'low', 'close', 'volume', 'amount']:
+                for c in ['open', 'high', 'low', 'close', 'volume', 'amount',
+                          'preclose']:
                     df[c] = pd.to_numeric(df[c], errors='coerce')
+                # 空串/0 是供应商「当日未定除权参考价」的表达，不是 0 元参考价；
+                # 保留 NaN 让 annotate 诚实降级为 unverified，绝不填充。
+                df.loc[df['preclose'] <= 0, 'preclose'] = np.nan
                 df = df.sort_values('date').reset_index(drop=True)
                 if use_cache:
                     self._save_kline_to_cache(code, df)
@@ -1760,7 +1831,10 @@ class DataEngine:
         # 量比（相对5日均量）
         df['avg_volume_5'] = df['volume'].rolling(5).mean()
         df['volume_ratio'] = df['volume'].fillna(1) / df['avg_volume_5'].replace(0, np.nan)
-        df['volume_ratio'] = df['volume_ratio'].fillna(1)
+        # 2026-12-08 审查（MED 伪造 1.0）：缺失量比填 1 等于宣称「量能正常」，与
+        # 同文件 get_all_quotes 明示的「缺失→None 不回填」契约相反，也让 rank 里
+        # 缺数据的票拿到中位名次。保留 NaN，由 scoring_model 判中性并让渡权重。
+        # （rolling(5) 的前 4 根同样是 NaN，不再被填成 1.0。）
         return df
 
     def _ensure_kline_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -1777,7 +1851,12 @@ class DataEngine:
         _indicator_cols = {'pct_chg', 'factor_close', 'ma5', 'ma10', 'ma20',
                            'avg_volume_5', 'volume_ratio'}
         if _indicator_cols.issubset(set(df.columns)):
-            return df
+            # 2026-12-08 审查（MED）：原判据只看「列在不在」。上游若把指标列建成
+            # 全 NaN（例如复权价 factor_close 算不出来、或缓存写入了占位列），
+            # 这里会直接放行，下游 ma20 / volume_ratio 一路拿 NaN 当有效因子值。
+            # 补一条：列在但关键列全空 → 视为没算过，强制重算。
+            if df['ma5'].notna().any() and df['volume_ratio'].notna().any():
+                return df
         return self._calc_kline_indicators(df)
 
     # ========== 4. 基本面财务快照（mootdx） ==========
@@ -1804,24 +1883,48 @@ class DataEngine:
                 data = fin.iloc[-1].to_dict() if len(fin) > 0 else {}
                 # mootdx 列名为中文拼音：jinglirun=净利润, zhuyingshouru=主营收入,
                 # zongguben=总股本, jingzichan=净资产, meigujingzichan=每股净资产
-                profit_val = float(data.get('jinglirun', 0) or 0)
-                income_val = float(data.get('zhuyingshouru', 0) or 0)
-                total_shares = float(data.get('zongguben', 0) or 0)
-                net_assets = float(data.get('jingzichan', 0) or 0)
-                bvps_val = float(data.get('meigujingzichan', 0) or 0)
-                # 计算 EPS 和 ROE
-                eps_val = profit_val / total_shares if total_shares > 0 else 0
-                roe_val = (profit_val / net_assets * 100) if net_assets > 0 else 0
+                # 2026-12-08 审查（MED · NaN 穿透 / 契约 B）：原五行 float(x or 0)
+                # 拦不住 NaN —— nan 是 truthy，nan or 0 仍是 nan，脏值会一路流进
+                # ROE/EPS 因子与 is_finite 判定，把「取不到」伪装成有效读数。
+                # 改走 _safe_float_opt：缺失/非有限 → None（落库为 NULL），
+                # 负值（净利润亏损、净资产为负）属业务语义，原样保留。
+                profit_val = self._safe_float_opt(data.get('jinglirun'))
+                income_val = self._safe_float_opt(data.get('zhuyingshouru'))
+                bvps_val = self._safe_float_opt(data.get('meigujingzichan'))
+                total_shares = self._positive_float_opt(data.get('zongguben'))
+                net_assets = self._positive_float_opt(data.get('jingzichan'))
+                # 计算 EPS 和 ROE：分母缺失时不编造 0，直接留 None
+                eps_val = (profit_val / total_shares
+                           if profit_val is not None and total_shares else None)
+                roe_val = (profit_val / net_assets * 100
+                           if profit_val is not None and net_assets else None)
+                # 2026-12-08 审查（HIGH 3 · report_date 恒为 '0'）：
+                # 原写法 str(fin.iloc[-1].name)[:7] 取的是**行索引名**。实测
+                # mootdx finance 返回 shape (1, 37)、index 为 RangeIndex，
+                # 于是 .name == 0 → report_date 永远 '0'；而 (code, report_date)
+                # 是 fin_cache 主键，结果一票只占一行、ORDER BY report_date DESC
+                # 失效、季报更替完全看不出。真实报告期在 updated_date 列
+                # （int YYYYMMDD，实测 600519 = 20261031）。
+                report_date = self._parse_mootdx_report_date(data.get('updated_date'))
                 result = {
-                    'eps': round(eps_val, 4),
-                    'roe': round(roe_val, 2),
+                    'eps': (round(eps_val, 4) if eps_val is not None else None),
+                    'roe': (round(roe_val, 2) if roe_val is not None else None),
                     'profit': profit_val,
                     'income': income_val,
                     'bvps': bvps_val,
                     'total_shares': total_shares,
-                    'report_date': str(fin.iloc[-1].name)[:7] if hasattr(fin.iloc[-1], 'name') else '',
+                    'report_date': report_date,
                 }
                 # 写入缓存（含 fetched_at，供 TTL 判定）
+                if not report_date:
+                    # 报告期未知就不落库：report_date 是主键的一部分，写 '' 会让
+                    # 该票各期财务挤在同一行，并与 _init_db 里「report_date='' 视为
+                    # 脏行刷成 1970 时间戳」的迁移互相打架。只返回内存结果，
+                    # 下次调用重新回源（换来的是可追溯的报告期，不是静默错位）。
+                    logger.warning(
+                        "财务快照缺报告期，跳过落库 %s: updated_date=%r",
+                        code, data.get('updated_date'))
+                    return result
                 conn = None
                 try:
                     import sqlite3
@@ -1860,7 +1963,10 @@ class DataEngine:
                 "WHERE code=? ORDER BY report_date DESC LIMIT 1", (code,)
             )
             row = cursor.fetchone()
-            if row and row[0] is not None:
+            # 2026-12-08 审查（MED）：原判据只看 row[0]（eps）。写库端修好 NaN 穿透后
+            # eps 可能诚实地为 NULL（如净利润缺失），若仍以 eps 非空当作「缓存有效」，
+            # 这些票每次调用都会回源重查，白白烧配额。改为「任一财务字段有值即可用」。
+            if row and any(v is not None for v in row[:5]):
                 fetched_at = row[6]
                 if fetched_at:
                     try:
@@ -1876,12 +1982,17 @@ class DataEngine:
                         logger.info(
                             f"fin_cache 过期({age}天>{self._fin_cache_ttl_days}天) → 回源重查 {code}")
                         return None
+                # 与写入端同口径（契约 B）：缺失留 None，不折叠成 0。
+                # 否则 fin_cache 里 NULL 的 roe 会在下游变成「ROE=0 的股票」，
+                # calc_fundamental_score 对 roe=0 与 roe=None 虽都走回退分支，
+                # 但 scoring_model:320 的 is_finite 判据会把 0 当有效覆盖，
+                # 于是「无数据」被算成「有数据」。
                 return {
-                    'eps': float(row[0] or 0),
-                    'roe': float(row[1] or 0),
-                    'profit': float(row[2] or 0),
-                    'income': float(row[3] or 0),
-                    'bvps': float(row[4] or 0),
+                    'eps': self._safe_float_opt(row[0]),
+                    'roe': self._safe_float_opt(row[1]),
+                    'profit': self._safe_float_opt(row[2]),
+                    'income': self._safe_float_opt(row[3]),
+                    'bvps': self._safe_float_opt(row[4]),
                     'report_date': str(row[5] or ''),
                 }
         except Exception as e:
@@ -1890,11 +2001,21 @@ class DataEngine:
         return None
     # ========== 5. 技术指标快捷版 ==========
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_technical_summary(self, code: str) -> dict:
-        """获取个股技术面摘要（基于baostock）"""
+        """获取个股技术面摘要（基于日线缓存，非全市场横向 RPS）。
+
+        2026-12-08 审查（MED 死代码 / 伪造中性值）：全仓已无调用点（原调用方随
+        短线策略改用 factor_library 后删除），保留是给脚本手工排查用。两处必须
+        说清楚的事实：① 这里的 rps_20 是「20 日涨幅百分数」，不是横截面 RPS 分位，
+        名字有误导；② 无 K 线时原来返回 rps_20=50 / macd_score=50，等于把「没数据」
+        冒充成「中性」。改为 None，让调用方看得见缺失。
+        """
         kline = self.get_kline(code, start_date=(datetime.now()-timedelta(days=200)).strftime('%Y-%m-%d'))
         if kline.empty or len(kline) < 20:
-            return {'rps_20': 50, 'macd_score': 50, 'ma_status': 'unknown'}
+            return {'rps_20': None, 'macd_score': None, 'ma_bias': None,
+                    'price_above_ma5': None, 'price_above_ma20': None,
+                    'ma_status': 'unknown'}
 
         close = kline['close']
 
@@ -1928,9 +2049,9 @@ class DataEngine:
             'ma_bias': round(ma20 * 100, 2),
             'price_above_ma5': ma5 > -0.01,
             'price_above_ma20': ma20 > -0.01,
+            'ma_status': ('多头' if ma5 > -0.01 and ma20 > -0.01
+                          else ('空头' if ma5 <= -0.01 and ma20 <= -0.01 else '纠缠')),
         }
-
-        # ========== 资金面 ==========
     # 数据源级别的熔断标志，各 endpoint 独立，互不影响
     _source_available = {
         'big_deal': True,         # stock_fund_flow_big_deal — 东财大单
@@ -2271,6 +2392,7 @@ class DataEngine:
             self._register_asharehub_failure('asharehub_financial', str(e))
         return None
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_financial_indicators_history(self, code: str, periods: int = 6) -> Optional[list]:
         """ASHareHub 财务指标多期历史序列（2026-10-29 新增，P-20261021-01）。
 
@@ -2362,6 +2484,7 @@ class DataEngine:
             'netprofit_yoy': _fv('netprofit_yoy'),
         }
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_disclosure_date(self, code: str, start_date: str = None,
                             end_date: str = None) -> Optional[list]:
         """ASHareHub 财报披露日期（2026-10-29 新增，P-20261021-01）。
@@ -2391,6 +2514,7 @@ class DataEngine:
             self._register_asharehub_failure('asharehub_financial', str(e))
         return None
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_forecast(self, code: str, period: str = None) -> Optional[list]:
         """ASHareHub 业绩预告（2026-10-29 新增，P-20261021-01）。
 
@@ -2761,8 +2885,13 @@ class DataEngine:
             except Exception:
                 logger.warning("东财 datacenter 整体不可达（akshare 也失败）")
                 datacenter_online = False
+            # 2026-12-08 审查（MED 伪造 0）：原来把失败写成 total=0.0，下游
+            # strategies/short_term.py 的市场评估会把「取不到」当成「北向零流入」
+            # 参与打分（north_score 落在 60 分档），reports 也会渲染成「净流出
+            # 0.00 亿」。合计值不可知就是不可知 —— 三个数值一律 None，由调用方
+            # 判 available 决定走中性还是让渡权重，绝不冒充业务读数。
             return {
-                'hgt': 0.0, 'sgt': 0.0, 'total': 0.0,
+                'hgt': None, 'sgt': None, 'total': None,
                 'time': '', 'available': False,
                 'error': 'securities_token_expired' if datacenter_online else 'datacenter_offline',
             }
@@ -2927,8 +3056,12 @@ class DataEngine:
                     f"同花顺强势股接口字段漂移：期望 {len(_expected_market_fields)} 个"
                     f"行情字段，实际仅 {len(_present)} 个 → 缺失 {_missing}。"
                     f"题材热度将不再展示涨跌幅（不伪造 0.0%）。")
+                # 2026-12-08 审查（MED 看不见的退化）：_update_source_status 只把
+                # 文案含「闸门/预算受限」的当成 degraded，schema_changed 记成
+                # available=True 且 degraded=False —— 健康表上看不出这个源已经
+                # 掉了一半字段。这里显式把 schema_changed 也纳入降级。
                 self._update_source_status(
-                    'ths_hot', True, f'schema_changed: 缺失 {_missing}')
+                    'ths_hot', True, f'降级: schema_changed 缺失 {_missing}')
             else:
                 self._update_source_status('ths_hot', True)
             df = pd.DataFrame(rows)
@@ -3080,12 +3213,19 @@ class DataEngine:
                             "total_amount": 0.0,
                             "type": str(row[col_type]) if col_type in df.columns else "",
                         }
-                    ratio = float(row[col_ratio]) if col_ratio in df.columns else 0.0
+                    # 2026-12-08 审查（HIGH 单位错）：akshare 的「占解禁前流通市值比例」
+                    # 是百分数（8.5 表示 8.5%），而消费端 core/risk_filter.py:78 按小数
+                    # 比较 ratio >= 0.5。不回除 100 的话，任何 0.5% 以上的解禁都会被判成
+                    # 「重大解禁压力」直接淘汰 —— 阈值实际降低了一百倍。
+                    ratio = float(row[col_ratio]) / 100.0 if col_ratio in df.columns else 0.0
                     amount = float(row[col_amt]) if col_amt in df.columns else 0.0
                     if ratio > cache[code]["max_ratio"]:
                         cache[code]["max_ratio"] = ratio
                         cache[code]["next_unlock_date"] = str(row[col_date])[:10]
-                    cache[code]["total_amount"] += amount
+                    # 2026-12-08 审查（MED NaN 污染）：amount 可能为 NaN，
+                    # 累加一次就把 total_amount 永久变成 NaN。
+                    if math.isfinite(amount):
+                        cache[code]["total_amount"] += amount
             self._lockup_cache = cache
             self._lockup_cache_date = today
             self._lockup_cache_horizon = days_ahead
@@ -3112,8 +3252,14 @@ class DataEngine:
             }
             或 None（无解禁事件或缓存不可用）
         """
+        # 2026-12-08 审查（MED 故障冒充无事件）：源不可用时返回 None，而
+        # core/risk_filter.py 把 None 解读成「无解禁事件」→ 静默放行。
+        # 改为返回带 unavailable 标记的字典，让风控侧能区分三态。
         if not self._source_available.get('lockup', True):
-            return None
+            return {"next_unlock_date": None, "max_ratio": None,
+                    "total_amount": None, "type": "",
+                    "unavailable": True,
+                    "reason": "解禁日历源不可用（接口异常或熔断）"}
         self._ensure_lockup_cache()
         code = str(code).zfill(6)
         return self._lockup_cache.get(code)
@@ -3202,7 +3348,10 @@ class DataEngine:
             institution["net_amt"] = round(institution["buy_amt"] - institution["sell_amt"], 1)
             self._update_source_status('dragon_tiger', True)
         else:
-            self._update_source_status('dragon_tiger', False, '无上榜记录')
+            # 2026-12-08 审查（MED 误报故障）：个股没有龙虎榜记录是常态，
+            # 原实现把它登记成源失败，一次正常查询就把整条龙虎榜源标黑。
+            self._update_source_status('dragon_tiger', True)
+            logger.debug(f"龙虎榜无上榜记录: {code}")
 
         return {"records": records, "seats": seats, "institution": institution}
 
@@ -3219,7 +3368,8 @@ class DataEngine:
             if error:
                 self._source_status[source_key]['last_error'] = str(error)[:100]
                 self._source_status[source_key]['degraded'] = \
-                    ('闸门' in str(error)) or ('预算受限' in str(error))
+                    (('闸门' in str(error)) or ('预算受限' in str(error))
+                     or ('降级' in str(error)))
             else:
                 self._source_status[source_key]['last_error'] = None
                 self._source_status[source_key]['degraded'] = False
@@ -3258,3 +3408,31 @@ class DataEngine:
     def _positive_float_opt(val):
         value = DataEngine._safe_float_opt(val)
         return value if value is not None and value > 0 else None
+
+    @staticmethod
+    def _parse_mootdx_report_date(raw):
+        """mootdx finance 的 updated_date（int YYYYMMDD）→ YYYY-MM-DD。
+
+        2026-12-08 审查（HIGH 3）：mootdx finance 的 DataFrame 只有 RangeIndex，
+        原先用 fin.iloc[-1].name 当作报告期，实测恒为 0，导致
+        fin_cache.report_date 全表为 '0'（主键 (code, report_date) 退化成
+        一票一行）。真实报告期只能从 updated_date 取（实测 600519 → 20261031）。
+
+        无法解析（None/0/NaN/长度不足/月日越界）时返回 None——
+        「报告期不可知」不能写成 '0' 或空串，否则会污染主键与 TTL 迁移逻辑。
+        """
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            if isinstance(raw, float) and not math.isfinite(raw):
+                return None
+            text = raw.strip() if isinstance(raw, str) else str(int(raw))
+        except (TypeError, ValueError):
+            return None
+        if len(text) != 8 or not text.isdigit():
+            return None
+        year, month, day = text[:4], text[4:6], text[6:8]
+        if not ('1990' <= year <= '2100') or not ('01' <= month <= '12') \
+                or not ('01' <= day <= '31'):
+            return None
+        return year + '-' + month + '-' + day

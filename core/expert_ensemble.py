@@ -463,6 +463,8 @@ class ExpertEnsemble:
             abstained=False,
         )
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
+    # 若日后接线，须补可回测的区分度验收；见 SKILL.md 已知缺口一节。
     def fuse_batch(self, stocks: List[Dict]) -> List[ExpertVerdict]:
         """批量融合"""
         return [self.fuse(s) for s in stocks]

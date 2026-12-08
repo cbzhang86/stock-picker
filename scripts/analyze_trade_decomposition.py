@@ -27,6 +27,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -51,11 +52,14 @@ def main():
     from core.data_engine import DataEngine
     de = DataEngine({})
 
-    conn = sqlite3.connect(DB_TRADES)
-    conn.row_factory = sqlite3.Row
-    trades = conn.execute(
-        "SELECT date, code, name, score, return_t1 FROM backtest_trades "
-        "WHERE run_id=? ORDER BY date", (args.run_id,)).fetchall()
+    # 2026-12-08 审查（MED 连接泄漏）：原实现裸 connect 全程不 close，
+    # 脚本跑完连接靠 GC 回收；批量调用时（如流水线里逐 run 分析）会累积
+    # 文件句柄并让 WAL 无法 checkpoint。改为 closing() 显式释放。
+    with closing(sqlite3.connect(DB_TRADES)) as conn:
+        conn.row_factory = sqlite3.Row
+        trades = conn.execute(
+            "SELECT date, code, name, score, return_t1 FROM backtest_trades "
+            "WHERE run_id=? ORDER BY date", (args.run_id,)).fetchall()
     if not trades:
         print(f"run {args.run_id} 无交易明细")
         return 1   # 2026-09-22（第二轮回归 P2-2）：失败退出码可感知（原 exit 0）

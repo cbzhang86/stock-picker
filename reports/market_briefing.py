@@ -169,7 +169,14 @@ def generate_market_briefing(recommendations: List[Dict],
     返回：格式化的市场简报字符串
     """
     de = DataEngine()
-    today = date.today()
+    # 2026-12-08 审查（LOW 时区）：原用 date.today()（本机时区），与
+    # reports/daily_report.py 的 _today_str()（北京时间）在两处口径不一致，
+    # 跨零点/非北京时区机器上简报日期会与落盘文件名差一天。
+    try:
+        from core.trading_calendar import beijing_now
+        today = beijing_now().date()
+    except Exception:
+        today = date.today()
     lines = []
 
     # ── 标题 ──（2026-09-07：微信端阅读为主，标题与各行加 emoji 提升可读性）
@@ -463,7 +470,11 @@ def generate_market_briefing(recommendations: List[Dict],
     if long_recs is None:
         try:
             from strategies.long_term import LongTermStrategy
-            _lt_cfg = (_load_briefing_config() or {}).get('long_term', {}).get('buy', {})
+            # 2026-12-08 审查（LOW 静默消失）：get('long_term', {}) 的默认值只在键
+            # 缺失时生效，值为 None 时继续 .get 会抛 AttributeError，被下方 except
+            # 吞掉 → 整个长线区块从简报里凭空消失。逐层用 or {}。
+            _lt_cfg = (((_load_briefing_config() or {}).get('long_term') or {})
+                       .get('buy') or {})
             long_cfg = {'buy': {'max_candidates': int(_lt_cfg.get('max_candidates', 5)
                                                       or 5),
                                 'min_score': float(_lt_cfg.get('min_score', 65) or 65)}}
@@ -512,7 +523,12 @@ def generate_market_briefing(recommendations: List[Dict],
         lines.append(f"  💡 短线：{_sell_rule_text()}")
     else:
         lines.append("  💡 长线：⏳3-6 个月，按月跟踪 🧭北向 + 📊季报")
-    lines.append(f"  ⏰ 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    try:
+        from core.trading_calendar import beijing_now
+        _gen_at = beijing_now().strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        _gen_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    lines.append(f"  ⏰ 生成时间: {_gen_at}")
     lines.append("  📌 仅供参考，不构成投资建议；买入请手动执行")
     lines.append("=" * 45)
 

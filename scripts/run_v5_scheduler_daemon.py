@@ -368,8 +368,19 @@ def scheduler_decision(now, receipts_dir=RECEIPTS):
                  ('duplicate_suppressed', 'pre_schedule_briefing_ready')]
     if len(attempted) >= MAX_ATTEMPTS_PER_DAY:
         return 'attempts_exhausted', len(attempted)
-    finished = [datetime.fromisoformat(row['finished_at_beijing']) for row in attempted
-                if row.get('finished_at_beijing')]
+    # 2026-12-08 审查（HIGH 崩溃）：回执是磁盘文件，任一行的 finished_at_beijing
+    # 畸形就 fromisoformat 抛 ValueError，把整次 tick 打成未捕获异常（守护进程
+    # 会带着这条异常退出，当日不再重试）。与上面 kline 预热段同一处理：
+    # 解析不出来就当这条记录没有完成时间，绝不因脏数据崩溃。
+    finished = []
+    for row in attempted:
+        raw = row.get('finished_at_beijing')
+        if not raw:
+            continue
+        try:
+            finished.append(datetime.fromisoformat(raw))
+        except (TypeError, ValueError):
+            continue
     if finished:
         elapsed = (now - max(finished)).total_seconds()
         if elapsed < RETRY_SECONDS:

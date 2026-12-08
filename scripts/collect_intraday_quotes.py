@@ -48,6 +48,22 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
             raise ValueError(f'{label} 无法转换为数值') from exc
         return number if math.isfinite(number) else None
 
+    # 2026-12-08 审查（HIGH 溯源失真）：get_all_quotes 在腾讯整批失败时会用
+    # 新浪批量接口补回该批（core/data_engine.py 的 _fetch_sina_quotes），此时
+    # frame 里的行来自两个上游，而快照头原来硬编码 source='tencent_quote'、
+    # amount_unit='CNY_from_10000_CNY' —— 事后无法解释「这批为什么缺量比/换手」。
+    # 采信 get_all_quotes 写在 attrs 上的 provider_mix（缺省视为纯腾讯）。
+    # 注意：两边口径已对齐（新浪股的 volume 已 ÷100 转手、amount 已是元），
+    # 所以只有「溯源」需要分开记，单位仍是同一套。
+    provider_mix = str(frame.attrs.get('provider_mix') or 'tencent_quote')
+    if provider_mix == 'mixed':
+        snapshot_source, amount_unit = 'mixed_tencent_sina', 'CNY_mixed'
+    elif provider_mix == 'sina_quote':
+        snapshot_source, amount_unit = 'sina_quote', 'CNY'
+    else:
+        snapshot_source, amount_unit = 'tencent_quote', 'CNY_from_10000_CNY'
+    volume_unit_eff = volume_unit
+
     records = []
     has_row_receipts = 'quote_received_at' in frame.columns
     if require_row_receipts and not has_row_receipts:
@@ -112,8 +128,8 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
         conn.execute('''INSERT INTO intraday_snapshots_v5
             (received_at,source,expected_codes,received_codes,volume_unit,amount_unit,depth_unit,
              scheduler_run_id,decision_eligible) VALUES (?,?,?,?,?,?,?,?,?)''',
-                     (received_at.isoformat(), 'tencent_quote', expected, len(records),
-                      volume_unit, 'CNY_from_10000_CNY', 'source_native_unknown',
+                     (received_at.isoformat(), snapshot_source, expected, len(records),
+                      volume_unit_eff, amount_unit, 'source_native_unknown',
                       scheduler_run_id, None if decision_eligible is None else int(decision_eligible)))
         conn.executemany('''INSERT INTO intraday_quotes_v5
             (received_at,code,source_time,quote_received_at,name,price,pre_close,open,high,low,

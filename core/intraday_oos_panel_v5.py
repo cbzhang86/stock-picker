@@ -150,9 +150,14 @@ def build_t1_quote_panel(db_path, start, end, *, is_trading_day,
                         (exit_available > exit_signal).any() or
                         ((exit_signal - exit_source).dt.total_seconds() > max_quote_age_seconds).any()):
                     raise ValueError('退出行情的源时点或接收时点无效')
+                # 2026-12-08 审查（MED 位置/标签混用）：下面两轮 iterrows 拿到的是
+                # 标签 index，却用 .iloc[index] 按位置取对齐列。当前三处 read_sql_query
+                # 都按 code 排序且未过滤，RangeIndex 恰好等于位置，所以没错；一旦
+                # 后续有人加过滤或 reset_index，标签与位置就会错位，把别人的源时点/
+                # 卖一价贴到这只票上。统一改成按标签 .loc 取值。
                 for index, record in exit_frame.iterrows():
                     exit_by_code[str(record['code']).zfill(6)] = {
-                        'label_end': exit_source.iloc[index],
+                        'label_end': exit_source.loc[index],
                         'label_available_at': exit_signal,
                         'exit_bid1_price': _positive(pd.Series([record['bid1_price']])).iloc[0],
                     }
@@ -160,11 +165,11 @@ def build_t1_quote_panel(db_path, start, end, *, is_trading_day,
             for index, record in entry.iterrows():
                 code = str(record['code']).zfill(6)
                 exit_record = exit_by_code.get(code)
-                ask = entry_ask.iloc[index]
+                ask = entry_ask.loc[index]
                 bid = exit_record['exit_bid1_price'] if exit_record else np.nan
                 gross = ((bid / ask) - 1 if pd.notna(ask) and pd.notna(bid) else np.nan)
                 row = {'code': code, 'signal_time': signal_time,
-                       'feature_available_at': entry_available.iloc[index],
+                       'feature_available_at': entry_available.loc[index],
                        'expected_exit_date': exit_day,
                        'label_end': exit_record['label_end'] if exit_record else pd.NaT,
                        'label_available_at': (exit_record['label_available_at']

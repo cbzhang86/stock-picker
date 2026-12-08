@@ -63,6 +63,16 @@ def load_costs(config: Optional[dict] = None,
         except Exception as e:
             src = {}
             where = f'config.yml 读取失败({type(e).__name__})'
+            # 2026-12-08 审查（MED 静默回落）：原来读文件失败只改 where 字符串，
+            # 四个成本常量悄悄变成 DEFAULTS 而没有任何告警 —— 这正是「配置漂移
+            # 不静默」契约最该防的场景（回测与实盘成本口径会静默分叉）。
+            key = (where, '__read__')
+            if key not in _WARNED:
+                _WARNED.add(key)
+                import logging
+                logging.getLogger(__name__).warning(
+                    f"成交成本读不到 config.yml（{type(e).__name__}: {str(e)[:80]}）"
+                    f"→ 四个常量全部回落 DEFAULTS {DEFAULTS}")
     out = {}
     for k, dv in DEFAULTS.items():
         v = src.get(k, dv)

@@ -48,6 +48,8 @@ reports/backtest_weekly.md
 # 2026-09-19 补：备份库/分析缓存/临时对账文件不入库
 data/backup/*.db
 data/backup/*.json
+# 2026-12-08 补：git bundle 备份是 10MB 的二进制快照，不入库
+data/backup/*.bundle
 data/cache/*.pkl
 data/_bf_*.json
 # 2026-09-22 补：T+1 回填对账产物实际写在 data/cache/ 下（原规则漏了该目录前缀，

@@ -293,9 +293,24 @@ try:
         missing = need - set(q.columns)
         check('quotes 必备列齐全', not missing, f'missing={missing}')
         import numpy as np
-        for col in ('price', 'pct_chg', 'amount', 'turnover', 'volume_ratio'):
-            v = pd_to_num(q[col]) if False else None
-        # pct_chg 缺失应表现为 NaN/None 而非 0 伪装
+        import pandas as _pd
+        # 2026-12-08 审查：原先这里是一段 if False 的死循环，循环体什么也不算，
+        # 下面紧跟的注释声称检查「缺失表现为 NaN 而不是 0 伪装」，但没有任何断言，
+        # 等于这一段的 pct_chg / 价格契约从未被冒烟覆盖。改成真正的数值契约校验：
+        # 硬校验只看与数据无关的部分（可数值化、不含 inf），比例类问题只报 WARN，
+        # 避免冒烟在停牌票或新股上产生与代码质量无关的假 FAIL。
+        num = {c: _pd.to_numeric(q[c], errors='coerce') for c in
+               ('price', 'pct_chg', 'amount', 'turnover', 'volume_ratio')}
+        check('quotes 数值列不含 inf',
+              all(not num[c].isin([np.inf, -np.inf]).any() for c in num), '')
+        bad_price = int((num['price'].dropna() <= 0).sum())
+        if bad_price:
+            W(f'WARN  非正价格 {bad_price} 行（停牌或源数据缺失，下游须自行过滤）')
+        over = int((num['pct_chg'].dropna().abs() > 31.0).sum())
+        if over:
+            W(f'WARN  涨跌幅越界 {over} 行（新股或 20cm 板，越界非必然错误）')
+        miss = {c: round(float(num[c].isna().mean()), 4) for c in num}
+        W('  quotes 缺失率: ' + json.dumps(miss, ensure_ascii=False))
         check('quotes 行数合理', len(q) > 1000, f'{len(q)} 行')
 except Exception:
     check('data_engine quotes', False, traceback.format_exc()[-200:])

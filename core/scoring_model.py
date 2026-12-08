@@ -180,6 +180,7 @@ class ScoringModel:
                 logger.warning(f"加载权重失败 {path}: {e}")
         return None
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def save_weights(self, version: str = None):
         """保存当前权重"""
         if version is None:
@@ -294,9 +295,20 @@ class ScoringModel:
             # 或实盘字段意外丢失）→ 数据不可用，权重让渡给活跃因子。
             # 注意区分"查过但不是热点"（is_hot_stock=False 存在）——那是真实
             # 信号，不算缺失，否则实盘 hot_theme 永远失效。
+            # 2026-12-08 审查（MED 空壳型假信号）：get_stock_blocks 失败时返回的是
+            # {'total': 0, 'boards': [], 'concept_tags': []} —— 一个真值 dict。
+            # 用 not stock_data.get('blocks') 判空会把它当成「查过且有归属」，
+            # 于是东财板块接口挂掉时 hot_theme 不再让渡权重，而是拿空壳当真数据
+            # 去算一个中性 50 分并计入总分。判据改为看 total / 非空列表。
+            _blocks = stock_data.get('blocks') or {}
+            _blocks_empty = not (
+                (isinstance(_blocks, dict)
+                 and (_blocks.get('total') or _blocks.get('boards')
+                      or _blocks.get('concept_tags')))
+                or (not isinstance(_blocks, dict) and _blocks))
             if factor_name == 'hot_theme' \
                     and 'is_hot_stock' not in stock_data \
-                    and not stock_data.get('blocks') \
+                    and _blocks_empty \
                     and not stock_data.get('concept_names'):
                 is_neutral = True
 
@@ -323,8 +335,14 @@ class ScoringModel:
                 if not _has_ratio and not _has_quality:
                     is_neutral = True
             if factor_name == 'valuation':
-                if not (_is_finite_number(stock_data.get('pe'))
-                        or _is_finite_number(stock_data.get('pb'))):
+                # 2026-12-08 审查（MED 判据错位）：calc_valuation_score 的入参
+                # （core/factor_library.py:478 起）只读 pb / ps / div_yield，pe 在
+                # 该函数里明确「不使用（保留字段以兼容上层调用）」。旧判据看 pe，
+                # 于是「有 pe 但没 pb」的票被判成有数据，实际拿到的仍是中性 50 分
+                # —— 又一次「缺失伪装成有效信号」。判据改为与消费端一致。
+                if not (_is_finite_number(stock_data.get('pb'))
+                        or _is_finite_number(stock_data.get('ps'))
+                        or _is_finite_number(stock_data.get('dividend_yield'))):
                     is_neutral = True
             if factor_name == 'institutional':
                 if (stock_data.get('dragon_tiger') is None
@@ -485,11 +503,25 @@ class ScoringModel:
                 tp = float(tp)
             except (TypeError, ValueError):
                 tp = 0.02
-            sl = abs(self.sell_config.get('stop_loss', -0.02))
+            # 2026-12-08 审查（MED 崩栈）：配置里把 stop_loss 写成 null 时
+            # abs(None) 直接抛 TypeError，整轮推荐中断；与上面 tp 同口径兜底。
+            try:
+                sl = abs(float(self.sell_config.get('stop_loss', -0.02)))
+            except (TypeError, ValueError):
+                sl = 0.02
             if self.sell_config.get('stop_mode', 'fixed') == 'atr':
                 atr = self._atr14(stock_data)
                 if atr is not None and price > 0:
-                    sl_dist = self.sell_config.get('atr_mult', 1.0) * atr
+                    # 2026-12-08 审查（MED 崩栈）：配置写 atr_mult: null 或字符串时
+                    # 这里 `None * atr` 抛 TypeError，整轮评分中断。atr 有值但乘数
+                    # 不可用时回落到固定止损（下面 else 分支同口径）。
+                    try:
+                        _am = float(self.sell_config.get('atr_mult', 1.0))
+                    except (TypeError, ValueError):
+                        _am = None
+                    sl_dist = _am * atr
+                    if sl_dist is None:
+                        sl_dist = price * sl
                     stop_price = round(max(price - sl_dist, 0.01), 2)
                 else:
                     stop_price = round(price * (1 - sl), 2)
@@ -697,7 +729,12 @@ class ScoringModel:
                     _atr_m = 1.0
                 _stop_txt = f"止损 {_atr_m:.1f}×ATR（自适应）"
             else:
-                _sl = abs(self.sell_config.get('stop_loss', -0.02))
+                # 2026-12-08 审查（MED 崩栈）：与 score_stock:507 同源 ——
+                # stop_loss: null 时 abs(None) 抛 TypeError，reasoning 路径同样崩溃。
+                try:
+                    _sl = abs(float(self.sell_config.get('stop_loss', -0.02)))
+                except (TypeError, ValueError):
+                    _sl = 0.02
                 _stop_txt = f"止损{price*(1-_sl):.2f}（-{_sl*100:.0f}%止损）"
             if tp > 0:
                 reasoning += (f"短线交易价值。"

@@ -156,6 +156,7 @@ class OOSValidator:
     TRADABLE_LIMIT_RET = 0.048       # 收盘价贴近最高价且当日涨幅不低于它 → 视为收盘封板
     TRADABLE_LIMIT_OPEN_GAP = 0.095  # 次日开盘相对当日收盘跳空不低于它 → 视为次日一字板开盘
 
+    # 2026-12-08 全仓走查：无生产调用点，仅被 tests/test_oos_validator_core_20260921.py 调用（测试专用）。
     @classmethod
     def tradable_mask(cls, df: pd.DataFrame) -> pd.Series:
         """标出「真的买得进、卖得出」的行。
@@ -185,8 +186,27 @@ class OOSValidator:
         abs_ret = dret.abs()
         max_abs = abs_ret.groupby(work['code'], sort=False).transform(
             lambda s: s.rolling(120, min_periods=20).max())
-        open_t1 = g['open'].shift(-1).apply(pd.to_numeric, errors='coerce') if 'open' in work.columns else pd.Series(np.nan, index=work.index)
-        quiet = max_abs < cls.TRADABLE_MAX_ABS_RET120
+        # 2026-12-08 审查（MED 跨停牌）：shift(-1) 取的是「下一行」而不是「下一交易日」，
+        # 个股停牌造成缺行时会跨越数日，拿错日期的开盘价去判「次日一字板」。
+        # 用窗口函数在同一 code 分区内比交易日序号，只在真正 T+1 行给值。
+        if 'open' in work.columns:
+            open_next_row = g['open'].shift(-1).apply(pd.to_numeric, errors='coerce')
+            # 交易日序号用面板里真实出现过的日期（同一市场截面），无需另取日历：
+            # 某只票缺某天，它的下一行序号就会跳 >1，正是要拦的情况。
+            _days = pd.DatetimeIndex(sorted(pd.to_datetime(work['date']).unique()))
+            sess_idx = pd.to_datetime(work['date']).map(dict(zip(_days, range(len(_days)))))
+            if sess_idx is not None:
+                step = sess_idx.groupby(work['code'], sort=False).shift(-1) - sess_idx
+                open_t1 = open_next_row.where(step.eq(1))
+            else:
+                open_t1 = open_next_row
+        else:
+            open_t1 = pd.Series(np.nan, index=work.index)
+        # 2026-12-08 审查（MED 反向放行）：max_abs 是 120 日滚动窗口（min_periods=20），
+        # 上市不足 20 个交易日的新股拿不到值 → NaN → fillna(False) 后在下面取反成 True
+        # → 次新股被无条件放行，与 docstring「缺列时宁可不用」的方向相反。
+        # 这里 NaN 直接按「不安静」处理（即不放行），由次日成交量/价格条件再筛。
+        quiet = max_abs.lt(cls.TRADABLE_MAX_ABS_RET120).fillna(True)
         limit_close = (close >= high - 1e-9) & (dret >= cls.TRADABLE_LIMIT_RET)
         limit_open = (open_t1 / close - 1.0) >= cls.TRADABLE_LIMIT_OPEN_GAP
         ok = (~quiet.fillna(False)) & (~limit_close.fillna(False)) & (~limit_open.fillna(False))
@@ -427,7 +447,11 @@ class OOSValidator:
 
         # ── volume_price：量比（当日量 / 5 日均量）→ 与实盘同一映射函数 ──
         if 'volume_price' in factors:
-            vol_ma5 = self._grp_rolling(df['volume'], df['code'], 5)
+            # 2026-12-08 审查（MED 口径分叉）：_grp_rolling 的窗口**含当日**，而
+            # backtest_engine._calc_volume_ratio 用的是 past = iloc[idx-5:idx]
+            # （不含当日）。同一因子两套定义，IC 不可互比。先把当日剔除再滚动。
+            vol_past = df.groupby('code', sort=False)['volume'].shift(1)
+            vol_ma5 = self._grp_rolling(vol_past, df['code'], 5)
             vol_ratio = df['volume'] / vol_ma5.replace(0, np.nan)
             df['_vol_ratio'] = vol_ratio
             df['volume_price'] = self._volume_ratio_score_vec(vol_ratio)
@@ -984,6 +1008,7 @@ class OOSValidator:
             'bottom_mean': round(float(np.mean(bot_means)), 4),
         }
 
+    # 2026-12-08 全仓走查：无生产调用点，仅被 tests/test_oos_validator_core_20260921.py 调用（测试专用）。
     def neutralized_ic(self, panel: pd.DataFrame, factor: str,
                        ret_col: str = RET_HOLD1D, n_buckets: int = 5,
                        min_stocks: int = 20) -> Dict:

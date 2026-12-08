@@ -55,6 +55,7 @@ ATR k=4 止损、扣 0.3115%：
 import logging
 import os
 import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -89,10 +90,11 @@ def breadth_series(db_path: str = None, lookback_days: int = 20,
     数据不足或异常一律返回空 DataFrame（调用方放行）。
     """
     empty = pd.DataFrame({'breadth': pd.Series(dtype='float64'),
-                          'n_valid': pd.Series(dtype='float64')})
+                          'n_valid': pd.Series(dtype='float64'),
+                          'n_codes': pd.Series(dtype='float64')})
     path = db_path or default_db_path()
     if not os.path.exists(path):
-        logger.debug('宽度闸门：K 线缓存不存在 %s', path)
+        logger.warning('宽度闸门：K 线缓存不存在 %s -> 宽度算不出来，闸门放行', path)
         return empty
     try:
         mtime = os.path.getmtime(path)
@@ -114,13 +116,14 @@ def breadth_series(db_path: str = None, lookback_days: int = 20,
     if where:
         sql = sql + ' WHERE ' + ' AND '.join(where)
     try:
-        conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
         try:
             raw = pd.read_sql_query(sql, conn, params=params)
         finally:
             conn.close()
     except Exception as exc:
-        logger.debug('宽度闸门：读 K 线失败 %s: %s', type(exc).__name__, str(exc)[:80])
+        logger.warning('宽度闸门：读 K 线失败 %s: %s -> 宽度算不出来，闸门放行',
+                       type(exc).__name__, str(exc)[:120])
         return empty
     if raw is None or raw.empty:
         return empty
@@ -137,18 +140,23 @@ def breadth_series(db_path: str = None, lookback_days: int = 20,
         wide = df.pivot_table(index='date', columns='code', values='close',
                               aggfunc='last').sort_index()
     except Exception as exc:
-        logger.debug('宽度闸门：透视失败 %s: %s', type(exc).__name__, str(exc)[:80])
+        logger.warning('宽度闸门：透视失败 %s: %s -> 宽度算不出来，闸门放行',
+                       type(exc).__name__, str(exc)[:120])
         return empty
     df = None
     ma = wide.rolling(int(lookback_days), min_periods=int(lookback_days)).mean()
     valid = wide.notna() & ma.notna()
     n_valid = valid.sum(axis=1).to_numpy(dtype='float64')
+    # 2026-12-08 审查（MED 假 0）：compute_breadth 原来把 n_codes 硬编码成 0，
+    # 报告里「有效票 5184 / 全池 0 只」自相矛盾。当日有收盘价的票数才是分母侧口径。
+    n_codes = wide.notna().sum(axis=1).to_numpy(dtype='float64')
     n_above = ((wide > ma) & valid).sum(axis=1).to_numpy(dtype='float64')
     with np.errstate(invalid='ignore', divide='ignore'):
         ratio = np.where(n_valid >= float(min_codes),
                          n_above / np.maximum(n_valid, 1.0), np.nan)
     index = pd.Index([str(x) for x in wide.index], name='date')
-    out = pd.DataFrame({'breadth': ratio, 'n_valid': n_valid}, index=index)
+    out = pd.DataFrame({'breadth': ratio, 'n_valid': n_valid,
+                        'n_codes': n_codes}, index=index)
     ok = np.isfinite(out['breadth'].to_numpy(dtype='float64', copy=False))
     out = out[ok]
     if len(_SERIES_CACHE) > 8:
@@ -163,7 +171,7 @@ def _recent_dates(as_of_date, need, db_path):
     if not os.path.exists(db_path):
         return []
     try:
-        conn = sqlite3.connect('file:%s?mode=ro' % db_path, uri=True)
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
         try:
             cur = conn.cursor()
             if as_of_date:
@@ -176,7 +184,8 @@ def _recent_dates(as_of_date, need, db_path):
         finally:
             conn.close()
     except Exception as exc:
-        logger.debug('宽度闸门：取交易日失败 %s: %s', type(exc).__name__, str(exc)[:80])
+        logger.warning('宽度闸门：取交易日失败 %s: %s -> 宽度算不出来，闸门放行',
+                       type(exc).__name__, str(exc)[:120])
         return []
 
 
@@ -190,7 +199,7 @@ def compute_breadth(as_of_date=None, db_path: str = None, lookback_days: int = 2
     path = db_path or default_db_path()
     dates = _recent_dates(as_of_date, int(lookback_days) + 5, path)
     if len(dates) < int(lookback_days):
-        logger.debug('宽度闸门：可用交易日 %d < %d', len(dates), lookback_days)
+        logger.warning('宽度闸门：可用交易日 %d < %d -> 宽度算不出来，闸门放行', len(dates), lookback_days)
         return None
     series = breadth_series(db_path=path, lookback_days=lookback_days,
                             min_codes=min_codes,
@@ -200,7 +209,9 @@ def compute_breadth(as_of_date=None, db_path: str = None, lookback_days: int = 2
     label = str(series.index[-1])
     return {'breadth': float(series['breadth'].iloc[-1]),
             'n_valid': int(series['n_valid'].iloc[-1]),
-            'n_codes': 0, 'date': label,
+            'n_codes': (int(series['n_codes'].iloc[-1])
+                        if 'n_codes' in series.columns else 0),
+            'date': label,
             'lookback_days': int(lookback_days)}
 
 
@@ -295,13 +306,16 @@ class MarketGate(object):
                     'reason': '宽度算不出来（K 线缓存缺失或有效票不足）-> 放行'}
         b = float(got['breadth'])
         top_n = self.top_n_for(b)
+        # 阈值语义与回测严格一致：breadth > 0.40（_m62 口径），不是 >=
         is_open = b > self.breadth_min
         reason = ('市场宽度 %.1f%%（%d 只站上 MA%d 的占比）%s 闸门 %.0f%% -> %s，只数 %s'
                   % (b * 100.0, int(got.get('n_valid') or 0), int(self.lookback_days),
                      '>' if is_open else '<=', self.breadth_min * 100.0,
                      '开闸' if is_open else '关闸', top_n))
         return {'open': bool(is_open), 'breadth': b, 'top_n': int(top_n),
-                'n_valid': int(got.get('n_valid') or 0), 'date': got.get('date'),
+                'n_valid': int(got.get('n_valid') or 0),
+                'n_codes': int(got.get('n_codes') or 0),
+                'date': got.get('date'),
                 'reason': reason}
 
     # ── 内部 ────────────────────────────────────────────────
@@ -314,13 +328,16 @@ class MarketGate(object):
                 return None
             return {'breadth': float(frame['breadth'].iloc[-1]),
                     'n_valid': int(frame['n_valid'].iloc[-1]),
+                    'n_codes': (int(frame['n_codes'].iloc[-1])
+                                if 'n_codes' in frame.columns else 0),
                     'date': str(frame.index[-1])}
         try:
             return compute_breadth(as_of_date=as_of_date, db_path=self._db_path,
                                    lookback_days=self.lookback_days,
                                    min_codes=self.min_codes)
         except Exception as exc:
-            logger.debug('宽度闸门：计算异常 %s: %s', type(exc).__name__, str(exc)[:80])
+            logger.warning('宽度闸门：计算异常 %s: %s -> 宽度算不出来，闸门放行',
+                           type(exc).__name__, str(exc)[:120])
             return None
 
 

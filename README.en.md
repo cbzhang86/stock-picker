@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **Current baseline (measured 2026-12-08)**: **1075 unit tests pass / 0 fail** (145 test files, ~59 s); isolated runtime smoke **35 pass / 0 fail**; regression gate **10 pass / 0 fail / 0 warn / 2 skip**. The V5 audit chain is not production-accepted yet.
+> **Current baseline (measured 2026-12-08)**: **1077 unit tests pass / 0 fail** (144 test files, ~2 min); isolated runtime smoke **35 pass / 0 fail**; regression gate **10 pass / 0 fail / 1 warn / 2 skip** (the warn is the performance-drift monitor: PSI=0.276 above 0.25, with only 23 baseline days against the declared 60). The V5 audit chain is not production-accepted yet.
 >
 > **Historical status (2026-09-21)**: Code frozen (stable v-G), entering the observation period. The scale back then was 565 test cases with gate 9/0 all green.
 >
@@ -360,7 +360,7 @@ All three must agree; changing one alone raises a warning (semantic comparison, 
 ```
 stock-picker/
 │
-├── core/                          Core Engine (74 modules / 19,082 lines)
+├── core/                          Core Engine (73 modules / 19,508 lines)
 │   ├── data_engine.py             Multi-source fusion (17 health keys / 12 hosts / 8 fuses / dual quote path / degradation registry)
 │   ├── factor_library.py          21 factor slots mapped to 0-100 (incl. liq_dev / vol_dev deviation factors)
 │   ├── factor_registry.py         Single source of truth for the factor list (derived lists are imported)
@@ -368,7 +368,7 @@ stock-picker/
 │   ├── market_gate.py             Market-breadth gate (MA20 breadth → open/close + advised name count)
 │   ├── technical_scorer.py        6-dim 100pt technical analysis
 │   ├── risk_filter.py             Pre-trade risk filter (incl. board-limit widths)
-│   ├── risk_controls_v5.py        V5 portfolio risk (crowding / correlation / vol fuse)
+│   ├── risk_controls_v5.py        Ledger-level pre-trade limit checks (research only, not wired)
 │   ├── backtest_engine.py         Backtest engine (open_t1, full costs, multi-benchmark)
 │   ├── backtest_store.py          Backtest result persistence
 │   ├── portfolio_optimizer.py     Position allocation
@@ -393,24 +393,24 @@ stock-picker/
 │   ├── execution_*.py (3)         Execution costs, evidence, ledger
 │   └── numeric.py                 Single numeric-fallback entry (None/NaN/inf)
 │
-├── strategies/                    Strategy Layer (4 modules / 2,000 lines)
+├── strategies/                    Strategy Layer (3 modules / 2,044 lines)
 │   ├── short_term.py              Short-term EOD (multi-factor + market assessment + ensemble + risk + shadow mode + pre-delivery rechecks)
 │   ├── long_term.py               Long-term strategy (5 fundamental factors)
 │   └── base.py                    Abstract strategy base class
 │
-├── reports/                       Report Layer (6 modules / 1,105 lines)
+├── reports/                       Report Layer (5 modules / 1,142 lines)
 │   ├── market_briefing.py         Daily briefing (degradation block + three-place registry checks)
 │   ├── short_delivery.py          Short-term delivery rendering (exit discipline rendered live)
 │   ├── backtest_report.py         Backtest report rendering
 │   └── daily_report.py            Markdown report I/O
 │
-├── feedback/                      Feedback Loop (5 modules / 1,771 lines)
+├── feedback/                      Feedback Loop (4 modules / 1,790 lines)
 │   ├── tracker.py                 SQLite prediction tracking (batch-level dedup)
 │   ├── optimizer.py               Ridge regression weight optimizer
 │   ├── drift_sample.py            Drift daily samples
 │   └── data_collector.py          Factor warehouse (daily snapshots)
 │
-├── scripts/                       User Entry Points (65 scripts / 16,071 lines)
+├── scripts/                       User Entry Points (64 scripts / 16,180 lines)
 │   ├── eod_stock_picker.py        Main entry (tail picks / long-term / --status)
 │   ├── daily_job.py               Daily unified scheduler (6 time modes)
 │   ├── pick.py                    Unified CLI entry (8 subcommands)
@@ -438,7 +438,7 @@ stock-picker/
 │   ├── prefetch_tdx.py            TDX valuation/event prefetch
 │   └── prefetch_asharehub.py      Non-trading-day quota prefetch
 │
-├── tests/                         1075 unit tests (145 files / 19,026 lines)
+├── tests/                         1077 unit tests (144 files / 19,040 lines)
 ├── config.yml                     Central configuration (weights / gate / exits / costs / maintenance)
 ├── SKILL.md                       AI assistant skill definition
 ├── CHEATSHEET.md                  Quick reference

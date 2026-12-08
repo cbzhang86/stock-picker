@@ -39,6 +39,24 @@ BAOSTOCK_CODE_FIELDS = [
     'adjustflag', 'tradestatus',
 ]
 
+BAOSTOCK_SH_PREFIXES = ('600', '601', '603', '605', '688', '689')
+"""BaoStock 证券代码里属于沪市的号段；不在这里的一律拼 sz.。
+
+必须与 core/data_engine.py:215 的 DataEngine.SH_PREFIXES 保持一致——两边不一致
+时，同一只票在缓存层与预热层会被拼成不同的市场前缀。2026-12-08 审查实测：
+sh.689009 能取回 26 行日线，sz.689009 返回空表；原先这里缺 '689'，689009（沪市
+CDR）在逐票通道永远查不到数据，冷启动分批里每一批都失败、永远到不了 60 个交易日
+深度（守卫测试 tests/test_v5_prewarm.py 钉住两处号段一致）。
+
+302（深市新代码段，例 302132）落 else 分支的 sz. 是正确的，无需单列。
+"""
+
+
+def baostock_symbol(code):
+    """裸六位代码 -> BaoStock 要求的 sh./sz. 前缀形式。"""
+    code = str(code).strip()
+    return ('sh.' if code.startswith(BAOSTOCK_SH_PREFIXES) else 'sz.') + code
+
 MIN_HISTORY_SESSIONS = 60
 """每只票必须保留的交易日根数：20 日均额窗口 + MA20 闸门 + 余量。"""
 LEGACY_BOOTSTRAP_SESSIONS = 35
@@ -139,6 +157,7 @@ def history_deep_enough(bars, minimum_sessions=MIN_HISTORY_SESSIONS):
     return history_depth(bars) >= minimum_sessions
 
 
+# 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
 def cache_ready(bars, source, minimum_sessions=MIN_HISTORY_SESSIONS):
     """成交额口径合格且历史深度达标，才算可用的日线快照。"""
     return (factor_history_ready(bars, source) and
@@ -577,8 +596,7 @@ def _fetch_baostock_code_chunk(payload):
     result, failures = {}, []
     try:
         for index, code in enumerate(codes, 1):
-            bs_code = ('sh.' if code.startswith(('600', '601', '603', '605', '688'))
-                       else 'sz.') + code
+            bs_code = baostock_symbol(code)
             try:
                 query = bs.query_history_k_data_plus(
                     bs_code, ','.join(BAOSTOCK_CODE_FIELDS),
@@ -1348,7 +1366,9 @@ def main(argv=None):
             # dry-run 的临时库是本次程序的中间产物，不留在磁盘上
             try:
                 db_path.unlink()
-            except FileNotFoundError:
+            except OSError:
+                # Windows 上刚关掉的连接仍可能短暂占着句柄（PermissionError），
+                # 只捕 FileNotFoundError 会用它覆盖掉真正的异常。
                 pass
     return 0 if success else 1
 

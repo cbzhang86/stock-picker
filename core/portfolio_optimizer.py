@@ -199,6 +199,7 @@ class PortfolioOptimizer:
             r['cash_pct'] = cash_pct
         return recs
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     @staticmethod
     def format_allocation(recs: List[Dict]) -> str:
         """格式化仓位分配文本（供报告使用）"""

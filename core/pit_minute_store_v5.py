@@ -74,6 +74,15 @@ def minutes_as_of(path, code, *, as_of, source):
         if len(candidates) > 1 and candidates[0][1] == candidates[1][1]:
             raise ValueError('同一证券来源存在相同采集时间的冲突快照')
         selected = candidates[0][0] if candidates else None
+        if selected is None:
+            # 2026-12-08 审查（MED 无意义查询）：as_of 之前没有任何快照时，原代码
+            # 仍会拿 None 去 WHERE s.id=? 查一次（恒 0 行）。列名对了但语义是
+            # 「查了一个不存在的 id」。直接返回同构空帧，省一次 IO。
+            return pd.DataFrame(columns=[
+                'market_time', 'open', 'high', 'low', 'close', 'volume', 'amount',
+                'snapshot_id', 'source', 'retrieved_at', 'frequency',
+                'adjustment_recorded', 'time_semantics', 'volume_unit', 'amount_unit',
+                'adjustment'])
         result = pd.read_sql_query('''SELECT b.market_time,b.open,b.high,b.low,b.close,b.volume,b.amount,
             s.id AS snapshot_id,s.source,s.retrieved_at,s.frequency,s.adjustment AS adjustment_recorded,s.time_semantics,s.volume_unit,s.amount_unit
             FROM minute_snapshots_v5 s JOIN minute_bars_v5 b ON b.id=s.id

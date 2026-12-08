@@ -115,10 +115,15 @@ class LongTermStrategy(BaseStrategy):
             risk_result = self.risk_filter.check_stock(stock, data_engine=self.data_engine)
             stock['risk_check'] = risk_result
 
-            if risk_result['passed'] or risk_result['score_penalty'] < 0.5:
+            # 2026-12-08 审查（MED 死条件）：risk_filter.check_stock 的 passed 判据是
+            # 「无淘汰原因 或 扣分 < 0.8」，score_penalty < 0.5 是它的子集、永不生效。
+            if risk_result['passed']:
                 # 长线：排除极小市值股票（<20亿；data_engine 已将腾讯亿元转元，按元比较）
-                mcap_yuan = stock.get('total_market_cap', 0) or 0
-                if mcap_yuan < 20 * 1e8:
+                # 2026-12-08 审查（HIGH 静默丢弃）：total_market_cap 缺失时是 None，
+                # 旧写法 or 0 把「不知道」当成「0 亿」，整只票被无声过滤掉 —— 新浪
+                # 备用源接管的那几批恰好没有市值字段。缺失按未知放行，由 size 因子让渡。
+                mcap_yuan = stock.get('total_market_cap')
+                if isinstance(mcap_yuan, (int, float)) and mcap_yuan > 0 and mcap_yuan < 20 * 1e8:
                     continue
                 candidates.append(stock)
 
@@ -142,11 +147,15 @@ class LongTermStrategy(BaseStrategy):
                 if kline is not None and not kline.empty:
                     close = kline['close']
                     # 120日RPS（中期动量）
+                    # 2026-12-08 审查（HIGH 伪造分数）：历史不足 120 根时旧写法写死
+                    # rps_20=50，等于给所有次新股发一个「中位动量」的假分数，还会被
+                    # 下面的横截面排名当成真实观测。改为 None —— scoring_model 的
+                    # _peri_map 会把 momentum 判中性、权重让渡给活跃因子。
                     if len(close) >= 120:
                         rps_120 = (close.iloc[-1] / close.iloc[-120] - 1) * 100
                         stock['rps_20'] = rps_120
                     else:
-                        stock['rps_20'] = 50
+                        stock['rps_20'] = None
 
                     macd = self.scoring_model.factor_lib.calc_macd_status(close)
                     stock['macd_status'] = macd
@@ -155,10 +164,10 @@ class LongTermStrategy(BaseStrategy):
                     stock['kline_df'] = kline
                 else:
                     stock['macd_status'] = {'score': 50, 'status': 'unknown'}
-                    stock['rps_20'] = 50
+                    stock['rps_20'] = None
             except Exception:
                 stock['macd_status'] = {'score': 50, 'status': 'unknown'}
-                stock['rps_20'] = 50
+                stock['rps_20'] = None
 
             # 基本面财务快照（回测模式下跳过实时API）
             if not is_backtest:
@@ -181,7 +190,11 @@ class LongTermStrategy(BaseStrategy):
 
         # 横截面RPS计算（长线用120日涨幅排名）
         # 修复（2026-09-05 审查 P3-3）：O(N²) 双重循环 → dict 一次映射 O(N)
-        all_returns = {s['code']: s.get('rps_20', 50) for s in enriched}
+        # 只对**真的有 120 日涨幅**的票做横截面排名（2026-12-08 审查）：
+        # 旧写法用 s.get('rps_20', 50) 把缺失填成 50，既污染排名基准，又让
+        # 缺数据的票拿到一个看似正常的名次。
+        all_returns = {s['code']: s.get('rps_20') for s in enriched
+                       if isinstance(s.get('rps_20'), (int, float))}
         if all_returns:
             rps_map = dict(zip(
                 all_returns.keys(),
@@ -203,6 +216,7 @@ class LongTermStrategy(BaseStrategy):
             logger.info(f"详评完成: {len(enriched)} 只")
         return enriched
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_hold_advice(self, stock_code: str) -> Dict:
         """查询某只股票的持股建议"""
         return {

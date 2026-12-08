@@ -308,6 +308,7 @@ class FactorDataCollector:
 
     # ── 读取（供回测使用） ──────────────────────────────────
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def load_capital_flow(self, date_str: str, code: str) -> Optional[float]:
         """读取某日某股的主力资金数据"""
         conn = None
@@ -322,6 +323,7 @@ class FactorDataCollector:
             if conn:
                 conn.close()
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def load_north_flow(self, date_str: str, code: str) -> Optional[float]:
         """读取某日某股的北向数据"""
         conn = None
@@ -336,6 +338,7 @@ class FactorDataCollector:
             if conn:
                 conn.close()
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def load_hot_stocks(self, date_str: str) -> set:
         """读取某日的强势股列表"""
         conn = None
@@ -349,6 +352,7 @@ class FactorDataCollector:
             if conn:
                 conn.close()
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def load_dragon_tiger(self, date_str: str, code: str) -> Optional[Dict]:
         """读取某日某股的龙虎榜数据"""
         conn = None
@@ -370,6 +374,7 @@ class FactorDataCollector:
             if conn:
                 conn.close()
 
+    # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_stats(self) -> Dict:
         """返回仓库统计信息"""
         conn = None

@@ -219,7 +219,12 @@ def check_weights_consistency():
     4. config.yml 仅查 sum（其权重段已声明为"历史草稿不生效"，与 v1 的因子级
        差异是设计如此，不再作为问题报告）
     """
+    # 2026-12-08 审查（HIGH 门禁形同虚设）：原先所有问题统一 `return 'WARN'`，
+    # 而 main() 只用 FAIL 计数当退出码 → 权重表坏了（sum≠1 / 与 v1.json 不一致 /
+    # north_flow≠0 / 非有限值）健康检查依然 exit 0，治理门禁永远拦不住。
+    # 现在分两档：口径与优先级链路错乱是 FAIL，集中度偏高仍是 WARN。
     problems = []
+    warnings = []
     notes = []
     # v1.json
     if not WEIGHTS_V1.exists():
@@ -244,10 +249,10 @@ def check_weights_consistency():
             problems.append(f"v1.json {mode} sum={s:.3f}")
         if _mw.get('north_flow', -1) != 0.0:
             problems.append(f"v1.json {mode}.north_flow={_mw.get('north_flow')} (expect 0)")
-        # P0-A/P2-L：单因子集中度
+        # P0-A/P2-L：单因子集中度（风险提示，不阻断健康检查）
         for fac, w in _mw.items():
             if w > 0.60:
-                problems.append(f"v1.json {mode}.{fac}={w:.2f} >0.60 集中度风险")
+                warnings.append(f"v1.json {mode}.{fac}={w:.2f} >0.60 集中度风险")
 
     # P0-A：ScoringModel 实际加载权重必须与 v1.json 一致（否则 v1>config 优先级失效）
     try:
@@ -286,10 +291,12 @@ def check_weights_consistency():
         problems.append(f"config.yml parse: {e}")
 
     if problems:
-        return 'WARN', "; ".join(problems)
+        return 'FAIL', "; ".join(problems + warnings)
     msg = "v1/DEFAULT sums=1.00; loaded==v1.json; caps OK"
     if notes:
         msg += "; " + "; ".join(notes)
+    if warnings:
+        return 'WARN', msg + "; " + "; ".join(warnings)
     return 'OK', msg
 
 

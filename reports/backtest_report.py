@@ -83,9 +83,19 @@ def generate_backtest_report(result: BacktestResult) -> str:
 
     lines.append("")
     lines.append("### 收益对比")
-    lines.append(f"- **沪深300**: {result.benchmark_return:+.2f}%")
+    # 2026-12-08 审查（HIGH）：benchmark_return 取不到时曾退化为 0.0，报告直接渲染
+    # 「沪深300 +0.00% / 超额 +X%」，看上去像跑赢了指数的真实结论。改为只说不可用。
+    _bench = getattr(result, 'benchmark_available', True) and result.benchmark_return is not None
+    if _bench:
+        lines.append(f"- **沪深300**: {result.benchmark_return:+.2f}%")
+    else:
+        lines.append("- **沪深300**: 基准数据不可用（区间内无对应指数 K 线）")
     lines.append(f"- **策略收益**: {result.strategy_return:+.2f}%")
-    lines.append(f"- **超额收益（基准为毛收益未扣成本，超额偏保守）**: {result.excess_return:+.2f}%")
+    if _bench and result.excess_return is not None:
+        lines.append(f"- **超额收益（基准为毛收益未扣成本，超额偏保守）**: "
+                     f"{result.excess_return:+.2f}%")
+    else:
+        lines.append("- **超额收益**: 无基准参照，不计算")
     lines.append("")
 
     # 权益曲线（文本块状图）
@@ -301,7 +311,13 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         lines.append(f"  🌐 北向资金：数据源暂不可用 ({north.get('error','未知')})")
     lines.append("")
 
+    # 2026-12-08 审查（LOW 数字不符）：原「共推荐 N 只」用 len(recommendations)，
+    # 但循环内无 code 的元信息条目会被跳过，实际渲染条数更少。改按渲染计数。
+    rendered = 0
     for i, rec in enumerate(recommendations, 1):
+        if not rec.get('code'):
+            continue
+        rendered += 1
         code = rec.get('code', 'N/A')
         name = rec.get('name', 'N/A')
         price = rec.get('price', 0)
@@ -328,14 +344,18 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         # 因子得分
         breakdown = rec.get('breakdown', {})
         if breakdown:
+            # 2026-12-08 审查（MED 崩溃）：breakdown 的 value 不保证是 dict
+            # （历史缓存/外部写入可能是 float），原写法 .get 直接 AttributeError，
+            # 而本函数是 daily_report.save_report → eod 的落盘路径且无 try 包裹。
             top_factors = sorted(
                 breakdown.items(),
-                key=lambda x: x[1].get('weighted', 0),
+                key=lambda x: (x[1].get('weighted', 0)
+                               if isinstance(x[1], dict) else 0),
                 reverse=True
             )
             desc_parts = []
             for factor, data in top_factors:
-                raw = data.get('raw_score', 0)
+                raw = data.get('raw_score', 0) if isinstance(data, dict) else 0
                 desc_parts.append(f"{factor} {raw:.0f}")
             lines.append(f"     关键因子：{' | '.join(desc_parts)}")
 
@@ -352,7 +372,7 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         lines.append("")
 
     lines.append(f"  {'─' * 45}")
-    lines.append(f"  共推荐 {len(recommendations)} 只标的")
+    lines.append(f"  共推荐 {rendered} 只标的")
     if mode == 'short':
         lines.append("  📌 短线：目标下一交易日按纪律卖出；停牌或无法成交时记录未成交并继续管理持仓。")
     if mode == 'long':

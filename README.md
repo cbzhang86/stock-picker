@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **当前基线（2026-12-08 实测）**：全量 **1075 单元测试通过 / 0 失败**（145 个测试文件，约 59 秒）；隔离动态冒烟 **35 通过 / 0 失败**；一键门禁 **10 通过 / 0 失败 / 0 告警 / 2 跳过**。V5 审计链尚未完成生产验收。
+> **当前基线（2026-12-08 实测）**：全量 **1077 单元测试通过 / 0 失败**（144 个测试文件，约 2 分钟）；隔离动态冒烟 **35 通过 / 0 失败**；一键门禁 **10 通过 / 0 失败 / 1 告警 / 2 跳过**（告警来自绩效漂移监控：PSI=0.276 超 0.25，且基准窗口仅 23 天 < 声明 60 天）。V5 审计链尚未完成生产验收。
 >
 > **历史状态（2026-09-21）**：代码冻结（稳定版 v-G），进入观察期。当时规模为 565 个用例 + 门禁 9/0 全绿。
 >
@@ -357,7 +357,7 @@ python scripts/verify.py
 ```
 stock-picker/
 │
-├── core/                          # 核心引擎（74 个模块 / 19,082 行）
+├── core/                          # 核心引擎（73 个模块 / 19,508 行）
 │   ├── data_engine.py             # 多源数据融合（17 健康键 / 12 主机 / 8 熔断 / 双行情源 / 降级影响登记）
 │   ├── factor_library.py          # 21 个因子口径的 0-100 评分映射（含 liq_dev / vol_dev 偏离因子）
 │   ├── factor_registry.py         # 因子清单唯一来源（其它模块导入派生列表）
@@ -365,7 +365,7 @@ stock-picker/
 │   ├── market_gate.py             # 市场宽度闸门（MA20 站上率 → 开闸/关闸 + 建议只数）
 │   ├── technical_scorer.py        # 6 维度 100 分制技术分析
 │   ├── risk_filter.py             # 风险前置过滤（含 board_limits 板宽口径）
-│   ├── risk_controls_v5.py        # V5 组合层风控（拥挤度 / 相关性 / 波动保险丝）
+│   ├── risk_controls_v5.py        # 账本级盘前额度校验（研究件，生产未接线）
 │   ├── backtest_engine.py         # 回测引擎（open_t1 口径、完整成本、多基准）
 │   ├── backtest_store.py          # 回测结果 SQLite 持久化
 │   ├── portfolio_optimizer.py     # 仓位分配
@@ -390,31 +390,31 @@ stock-picker/
 │   ├── execution_*.py (3 个)      # 执行成本、证据、账本
 │   └── numeric.py                 # 数值兜底唯一入口（None/NaN/inf 统一处理）
 │
-├── strategies/                    # 策略层（4 个模块 / 2,000 行）
+├── strategies/                    # 策略层（3 个模块 / 2,044 行）
 │   ├── short_term.py              # 短线尾盘策略（多因子 + 市场评估 + ensemble + 组合风控 + 影子模式 + 交付复检）
 │   ├── long_term.py               # 长线策略（基本面 5 因子）
 │   └── base.py                    # 策略抽象基类
 │
-├── reports/                       # 报告层（6 个模块 / 1,105 行）
+├── reports/                       # 报告层（5 个模块 / 1,142 行）
 │   ├── market_briefing.py         # 每日市场简报（含降级警示块 + 三处登记校验）
 │   ├── short_delivery.py          # 短线交付渲染（含卖出纪律实时渲染）
 │   ├── backtest_report.py         # 回测报告渲染
 │   └── daily_report.py            # Markdown 报告文件存储
 │
-├── feedback/                      # 反馈循环（5 个模块 / 1,771 行）
+├── feedback/                      # 反馈循环（4 个模块 / 1,790 行）
 │   ├── tracker.py                 # SQLite 预测追踪（批次级防重）
 │   ├── optimizer.py               # Ridge 回归权重优化器
 │   ├── drift_sample.py            # 漂移日度样本
 │   └── data_collector.py          # 因子仓库（逐日快照）
 │
-├── scripts/                       # 用户入口（65 个脚本 / 16,071 行）
+├── scripts/                       # 用户入口（64 个脚本 / 16,180 行）
 │   ├── eod_stock_picker.py        # 主入口（尾盘选股 / 长线 / --status）
 │   ├── daily_job.py               # 每日统一调度（6 种 time-mode）
 │   ├── pick.py                    # 统一 CLI 入口（8 个子命令）
 │   ├── verify.py                  # 10 项健康检查
 │   ├── verify_v5_isolated.py      # 隔离副本中的 V5 + 全量 + 动态冒烟发布回归
 │   ├── verify_runtime_smoke.py    # 35 项动态冒烟（仅允许在隔离副本内运行）
-│   ├── evaluate_all.py            # 回归门禁（10 通过 / 2 跳过）
+│   ├── evaluate_all.py            # 回归门禁（--full：10 通过 / 1 告警 / 2 跳过）
 │   ├── calibrate_weights.py       # OOS 权重校准（双闸门）
 │   ├── recalibrate_thresholds.py  # 门槛重校（实测/OOS 代理双模式）
 │   ├── postmortem.py              # 复盘笔记（预测-对账闭环）
@@ -435,7 +435,7 @@ stock-picker/
 │   ├── prefetch_tdx.py            # 通达信估值/事件预取
 │   └── prefetch_asharehub.py      # 非交易日配额预取
 │
-├── tests/                         # 1075 个单元测试（145 个文件 / 19,026 行）
+├── tests/                         # 1077 个单元测试（144 个文件 / 19,040 行）
 ├── config.yml                     # 中心配置（权重 / 闸门 / 卖出纪律 / 成本 / 维护开关）
 ├── SKILL.md                       # AI 助手技能文件
 ├── CHEATSHEET.md                  # 使用备忘录
