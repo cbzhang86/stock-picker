@@ -71,3 +71,10 @@ data/cache/_smoke.out
 data/cache/oos_push_*.txt
 data/backup/healthcheck_msg_*.txt
 reports/*.md
+# 2026-12-06 补：运行时状态 / 调度锁 / 模型缓存产物（每日重生成，不入库）
+data/run_state/
+data/cache/*.lock
+data/cache/model_lgbm_*
+data/cache/portfolio_v*.json
+data/cache/signal_*.json
+data/cache/band_cmp_*.json
