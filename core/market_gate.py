@@ -43,12 +43,14 @@ ATR k=4 止损、扣 0.3115%：
 
 1. **算不出来就放行**：DB 缺失 / 有效股票数不足 / 任何异常 -> open=True、
    top_n=None，回退调用方既有逻辑。绝不让新模块把整条链路弄崩。
-2. **零网络、零配额**：只读 data/cache/kline_cache.db。
-3. **无前视**：只用 date <= as_of 的数据；MA20 用 min_periods=20，上市不足
-   20 天的票不进分母（不按中性值填充）。
-4. **口径与回测一致**：深度用「当日收盘 vs 当日 MA20」（_m62.py 的口径）。
-   实盘 14:50 跑时当日收盘价尚未定型，用 14:50 的最新价近似收盘价——
-   与回测的差异只有最后 7 分钟，属已知近似，不引入未来信息。
+2. **零网络、零配额**：磁盘只读 data/cache/kline_cache.db；另用调用方已有的
+   当日行情快照 DataFrame，不额外发起请求。
+3. **无前视**：磁盘历史只用 date < as_of 的日线，当日部分只用决策时刻已有的
+   14:50 快照价；MA20 用 20 根（回测含当日 / 实盘 = 前 19 根 + 当日快照价），
+   历史不足 19 根的票不进分母（不按中性值填充）。
+4. **口径与回测一致**：宽度 = 当日价 > 当日 MA20 的占比（_m62.py 的口径）。
+   回测用当日收盘；实盘 14:50 用当日快照最新价作为「当日收盘」代理，
+   由 compute_breadth_intraday() 合成，与回测的差异只有最后 7 分钟，属已知近似。
 5. **回测要快**：回测逐日调用 evaluate()，故 preload() 一次载入、之后全是查表；
    实盘只算最近 25 个交易日（一次查询）。
 """
@@ -193,8 +195,10 @@ def compute_breadth(as_of_date=None, db_path: str = None, lookback_days: int = 2
                     min_codes: int = 200):
     """算 as_of_date（含）当日宽度，返回 dict 或 None。
 
-    实盘路径：只取最近 lookback+5 个交易日（一次查询）。
-    as_of_date 为 None 时取缓存里最新的交易日（实盘 14:50 跑时通常就是上一交易日）。
+    历史回放/盘后诊断路径：只取最近 lookback+5 个交易日（一次查询）。
+    as_of_date 为 None 时取缓存里最新的交易日。
+    实盘 14:50 决策不要以 None 调用本函数——当日 K 线桶尚未落库（15:10+ 才写），
+    会拿到 T−1；应调用 compute_breadth_intraday() 用当日快照合成当日宽度。
     """
     path = db_path or default_db_path()
     dates = _recent_dates(as_of_date, int(lookback_days) + 5, path)
@@ -213,6 +217,95 @@ def compute_breadth(as_of_date=None, db_path: str = None, lookback_days: int = 2
                         if 'n_codes' in series.columns else 0),
             'date': label,
             'lookback_days': int(lookback_days)}
+
+
+def compute_breadth_intraday(quotes_df, as_of_date, db_path: str = None,
+                             lookback_days: int = 20, min_codes: int = 200):
+    """用当日 14:50 行情快照 + T−1 及以前的日线合成当日宽度（实盘口径）。
+
+    2026-12-09：实盘 14:50 决策时 kline_cache 当日桶尚未写入（盘后 15:10+ 才落库），
+    compute_breadth(as_of_date=None) 会拿到 T−1，造成相对回测的信号漂移。
+    本函数把当日快照最新价当作「当日收盘」代理，MA20 = 前 19 根日线收盘 +
+    当日快照价（共 20 根），与回测 rolling(20) 含当日一致，全部输入决策时可得。
+
+    quotes_df 需含 code / price 两列；code 归一为 6 位。算不出来一律返回 None
+    （调用方放行），绝不静默回退到 T−1。
+    """
+    if quotes_df is None or getattr(quotes_df, 'empty', True):
+        return None
+    if as_of_date is None:
+        logger.warning('宽度闸门：缺少决策日期 -> 宽度算不出来，闸门放行')
+        return None
+    try:
+        cols = set(quotes_df.columns)
+        if 'code' not in cols or 'price' not in cols:
+            logger.warning('宽度闸门：快照缺 code/price 列 -> 宽度算不出来，闸门放行')
+            return None
+        q = quotes_df.loc[:, ['code', 'price']].copy()
+        q['code'] = q['code'].astype(str).str.zfill(6)
+        q['price'] = pd.to_numeric(q['price'], errors='coerce')
+        q = q[np.isfinite(q['price'].to_numpy(dtype='float64', copy=False))]
+        q = q[q['price'] > 0]
+        if q.empty:
+            return None
+        q = q.drop_duplicates(subset='code', keep='last')
+        n_codes = int(len(q))
+        codes = sorted(q['code'].tolist())
+        path = db_path or default_db_path()
+        if not os.path.exists(path):
+            logger.warning('宽度闸门：K 线缓存不存在 %s -> 宽度算不出来，闸门放行', path)
+            return None
+        day = str(as_of_date)
+        need = int(lookback_days) - 1
+        if need < 1:
+            return None
+        # 只取 T−1 及以前；60 个自然日覆盖 19 根交易日 + 长假余量。
+        start = (pd.Timestamp(day) - pd.Timedelta(days=60)).strftime('%Y-%m-%d')
+        prior_sums = {}
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            for i in range(0, len(codes), 500):
+                chunk = codes[i:i + 500]
+                marks = ','.join('?' for _ in chunk)
+                sql = ('SELECT code, close FROM kline_cache WHERE date < ? '
+                       'AND date >= ? AND code IN (' + marks + ') '
+                       'ORDER BY code, date DESC')
+                params = [day, start] + chunk
+                raw = pd.read_sql_query(sql, conn, params=params)
+                if raw is None or raw.empty:
+                    continue
+                raw['code'] = raw['code'].astype(str).str.zfill(6)
+                raw['close'] = pd.to_numeric(raw['close'], errors='coerce')
+                raw = raw[np.isfinite(raw['close'].to_numpy(dtype='float64', copy=False))]
+                raw = raw[raw['close'] > 0]
+                for code, grp in raw.groupby('code', sort=False):
+                    closes = grp['close'].to_numpy(dtype='float64', copy=False)[:need]
+                    if len(closes) == need:
+                        prior_sums[code] = float(closes.sum())
+        finally:
+            conn.close()
+        n_valid = 0
+        n_above = 0
+        for code, price in zip(q['code'].tolist(),
+                               q['price'].to_numpy(dtype='float64', copy=False)):
+            s = prior_sums.get(code)
+            if s is None:
+                continue
+            ma = (s + float(price)) / float(lookback_days)
+            n_valid += 1
+            if float(price) > ma:
+                n_above += 1
+        if n_valid < int(min_codes):
+            logger.warning('宽度闸门：当日快照有效票 %d < %d（19 根历史不足）-> 宽度算不出来，闸门放行',
+                           n_valid, int(min_codes))
+            return None
+        return {'breadth': float(n_above) / float(n_valid), 'n_valid': int(n_valid),
+                'n_codes': int(n_codes), 'date': day,
+                'lookback_days': int(lookback_days)}
+    except Exception as exc:
+        logger.warning('宽度闸门：当日快照宽度计算异常 %s: %s -> 宽度算不出来，闸门放行',
+                       type(exc).__name__, str(exc)[:120])
+        return None
 
 
 class MarketGate(object):
@@ -286,20 +379,35 @@ class MarketGate(object):
         return int(self.fallback_top_n)
 
     # ── 闸门 ────────────────────────────────────────────────
-    def evaluate(self, as_of_date=None, force_refresh: bool = False):
+    def evaluate(self, as_of_date=None, force_refresh: bool = False, quotes=None):
         """返回 {open, breadth, top_n, n_valid, date, reason}。
 
         open=False 表示当日不该建仓（宽度不足）；breadth is None 表示宽度算不出来，
         此时**一律放行**，不改变既有行为。
+
+        quotes：实盘传当日 14:50 行情快照 DataFrame（含 code/price），改由
+        compute_breadth_intraday() 合成当日宽度；不传（回测/盘后诊断）时保持
+        原有按 kline_cache 历史交易日取值的路径。
         """
         if not self.enabled:
             return {'open': True, 'breadth': None, 'top_n': None, 'n_valid': 0,
                     'date': None,
                     'reason': '宽度闸门已关闭（market_gate.enabled=false）'}
-        key = str(as_of_date) if as_of_date else '__latest__'
-        if force_refresh or key not in self._cache:
-            self._cache[key] = self._lookup(as_of_date)
-        got = self._cache[key]
+        if quotes is not None:
+            # 实盘：当日快照口径，每次重算，不写 _cache（避免跨 run 污染）。
+            try:
+                got = compute_breadth_intraday(
+                    quotes, as_of_date, db_path=self._db_path,
+                    lookback_days=self.lookback_days, min_codes=self.min_codes)
+            except Exception as exc:
+                logger.warning('宽度闸门：当日快照宽度计算异常 %s: %s -> 宽度算不出来，闸门放行',
+                               type(exc).__name__, str(exc)[:120])
+                got = None
+        else:
+            key = str(as_of_date) if as_of_date else '__latest__'
+            if force_refresh or key not in self._cache:
+                self._cache[key] = self._lookup(as_of_date)
+            got = self._cache[key]
         if not got:
             return {'open': True, 'breadth': None, 'top_n': None, 'n_valid': 0,
                     'date': None,

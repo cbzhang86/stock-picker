@@ -357,7 +357,13 @@ class ShortTermStrategy(BaseStrategy):
                 if is_backtest and getattr(self.market_gate, '_series', None) is None:
                     # 回测一次预载整段宽度序列，之后全是查表（首次约 25s，仅一次）
                     self.market_gate.preload()
-                _gate = self.market_gate.evaluate(_as_of)
+                # 2026-12-09：实盘 14:50 当日 K 线桶未落库（15:10+ 才写），
+                # 必须传当日快照算当日宽度；拿不到快照时 evaluate() 现有
+                # 「算不出来 -> 放行」语义兜底，绝不静默退回 T−1。
+                _gate_quotes = None if is_backtest else quotes_df
+                if _gate_quotes is not None and not is_backtest:
+                    _as_of = datetime.now().strftime('%Y-%m-%d')
+                _gate = self.market_gate.evaluate(_as_of, quotes=_gate_quotes)
             except Exception as _exc:      # 闸门自身故障绝不能阻断选股
                 logger.warning(f"宽度闸门异常（放行）: {type(_exc).__name__}: {_exc}")
                 _gate = {'open': True, 'breadth': None, 'top_n': None, 'reason': None}
