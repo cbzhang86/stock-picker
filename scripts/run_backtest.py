@@ -78,13 +78,15 @@ def main():
     # P1（2026-09-18）：卖出规则参数覆盖——出场网格实验用，仅作用于本次运行，
     # 不修改 config.yml。与 --start/--end 组合使用。
     parser.add_argument('--sell-tp', type=float, default=None,
-                        help='覆盖 take_profit（如 0.03）')
+                        help='覆盖 take_profit（如 0.03；传 0 = 不设止盈）')
     parser.add_argument('--sell-sl', type=float, default=None,
                         help='覆盖 stop_loss（如 -0.03）')
     parser.add_argument('--sell-days', type=int, default=None,
                         help='覆盖 time_stop_days（如 1 = T+1 收盘退出）')
     parser.add_argument('--sell-stop-mode', choices=['fixed', 'atr'], default=None,
-                        help='覆盖 stop_mode（atr = max(atr_mult×ATR14, |stop_loss|)）')
+                        help='覆盖 stop_mode（atr = 止损距离 atr_mult×ATR14，2026-12-07 起不再与 stop_loss 取 min）')
+    parser.add_argument('--atr-mult', type=float, default=None,
+                        help='覆盖 atr_mult（如 4.0 = 止损 4×ATR14）')
     parser.add_argument('--crowding-avg-pct', type=float, default=None,
                         help='覆盖拥挤度断路器阈值（全市场日均涨幅绝对值，0=关闭）'
                              '——P3 A/B 实验用，不修改 config.yml')

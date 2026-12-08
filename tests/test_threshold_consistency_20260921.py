@@ -137,9 +137,9 @@ class TestDocTestCountFreshness(unittest.TestCase):
     """
 
     DOC_PATTERNS = {
-        'README.md': r'(\d{3})\s*单元测试',
-        'README.en.md': r'(\d{3})\s*unit tests',
-        'SKILL.md': r'(\d{3})\s*单元测试',
+        'README.md': r'(\d{3,4})\s*单元测试',
+        'README.en.md': r'(\d{3,4})\s*unit tests',
+        'SKILL.md': r'(\d{3,4})\s*单元测试',
     }
 
     @classmethod

@@ -44,13 +44,14 @@ class TestLiquidityAndVolatility(unittest.TestCase):
         short = v1['short']
         self.assertAlmostEqual(short['liquidity'], 0.0,
                                msg='liquidity（原始 log amount）84% 是规模效应，保持 0')
-        self.assertAlmostEqual(short['volatility'], 0.06,
-                               msg='volatility 已按方案 G 启用 0.06')
+        # 2026-12-07：hot_theme 归零后按原比例重归一 + 单因子上限 0.30
+        self.assertAlmostEqual(short['volatility'], 0.1354838709677419,
+                               msg='volatility 权重随重归一升至 13.5%')
         self.assertAlmostEqual(sum(v for v in short.values()
                                    if isinstance(v, (int, float))), 1.0)
         cfg = io.open(os.path.join(PROJECT_ROOT, 'config.yml'), encoding='utf-8').read()
         self.assertIsNotNone(re.search(r'(?m)^\s*liquidity:\s*0\.00', cfg))
-        self.assertIsNotNone(re.search(r'(?m)^\s*volatility:\s*0\.06', cfg))
+        self.assertIsNotNone(re.search(r'(?m)^\s*volatility:\s*0\.1354', cfg))
 
     def test_scoring_model_neutral_detection(self):
         """缺流动性/波动率数据 → 中性化标记（权重让渡路径可用）"""

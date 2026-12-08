@@ -81,6 +81,7 @@ TRANSFER_FEE = _cost['transfer_fee']  # 过户费，买卖双向
 # 收益口径列
 RET_HOLD1D = 'ret_hold1d'       # close_t0 → close_t1（收盘到收盘代理）
 RET_HOLD3D = 'ret_hold3d'       # close_t0 → close_t3（IC 衰减曲线用，2026-09-05）
+RET_HOLD4D = 'ret_hold4d'       # open_t1 → close_t4（生产持仓期：次日开盘买，第 4 日收盘卖）
 RET_HOLD5D = 'ret_hold5d'       # close_t0 → close_t5（同上）
 RET_INTRADAY = 'ret_intraday'   # open_t1 → close_t1（次日开盘买 → 收盘卖）
 RET_OVERNIGHT = 'ret_overnight'  # close_t0 → open_t1（隔夜跳空，旧 kfactor 口径）
@@ -88,6 +89,7 @@ RET_OVERNIGHT = 'ret_overnight'  # close_t0 → open_t1（隔夜跳空，旧 kfa
 RET_LABELS = {
     RET_HOLD1D: 'T日收盘→T+1收盘（日线代理，含成本假设）',
     RET_HOLD3D: 'T日收盘→T+3收盘（日线代理，供 IC 衰减诊断）',
+    RET_HOLD4D: 'T+1开盘→T+4收盘（生产持仓期，含成本假设）',
     RET_HOLD5D: 'T日收盘→T+5收盘（日线代理，供 IC 衰减诊断）',
     RET_INTRADAY: 'T+1开盘→T+1收盘（日内价格代理，含成本假设）',
     RET_OVERNIGHT: 'T日收盘→T+1开盘（只吃隔夜跳空，旧kfactor口径）',
@@ -142,12 +144,54 @@ class OOSValidator:
         panel = df[(df['date'] >= start_date) & (df['date'] <= end_date)].copy()
         panel = panel[panel[RET_HOLD1D].notna()
                       | panel[RET_INTRADAY].notna()
-                      | panel[RET_OVERNIGHT].notna()].copy()
+                      | panel[RET_OVERNIGHT].notna()
+                      | panel[RET_HOLD4D].notna()].copy()
         logger.info(
             f"因子面板构造完成: {len(panel)} 行 | "
             f"{panel['date'].nunique()} 个交易日 | {panel['code'].nunique()} 只股票"
         )
         return panel
+
+    TRADABLE_MAX_ABS_RET120 = 0.075  # 过去 120 个交易日 |日收益| 最大值低于它 → 视为 5% 涨跌停板标的
+    TRADABLE_LIMIT_RET = 0.048       # 收盘价贴近最高价且当日涨幅不低于它 → 视为收盘封板
+    TRADABLE_LIMIT_OPEN_GAP = 0.095  # 次日开盘相对当日收盘跳空不低于它 → 视为次日一字板开盘
+
+    @classmethod
+    def tradable_mask(cls, df: pd.DataFrame) -> pd.Series:
+        """标出「真的买得进、卖得出」的行。
+
+        为什么需要它：2026-12-06 的前视检验里，任何按因子分数取 top-1 的组合只要
+        不过滤，收益就被 ST 与一字板吃掉——那些票当日收盘即封板，次日开盘还在一字
+        板上，回测里「14:50 买入、次日开盘卖出」根本不可能成交。过滤前样本里 ST
+        代理占 15%、收盘封板占 1.8%，足够把负收益翻成正收益。
+
+        三条剔除（全部只用当日及之前的信息，无前视）：
+          1. ST 代理：过去 120 日 |日收益| 从未超过 7.5% → 5% 涨跌停板标的。
+             这里**不追求精确识别 ST**：漏判 ST 只是留下几只票，误判正常大盘股
+             会把流动性最好的样本删掉，代价不对称。
+          2. 收盘封板：close >= high 且当日涨幅 >= 4.8% → 收盘价买不到。
+          3. 次日一字板开盘：次日开盘相对当日收盘跳空 >= 9.5% → 次日开盘卖不掉。
+        停牌/缺价（open_t1 <= 0 或非有限）一并剔除。
+
+        返回布尔 Series，索引与 df 对齐。缺列时返回全 False（宁可不用，不误放行）。
+        """
+        if df.empty or not {'code', 'date', 'close', 'high'} <= set(df.columns):
+            return pd.Series(False, index=df.index, dtype=bool)
+        work = df.sort_values(['code', 'date'])
+        g = work.groupby('code', sort=False)
+        close = pd.to_numeric(work['close'], errors='coerce')
+        high = pd.to_numeric(work['high'], errors='coerce')
+        dret = close / g['close'].shift(1).apply(pd.to_numeric, errors='coerce') - 1.0
+        abs_ret = dret.abs()
+        max_abs = abs_ret.groupby(work['code'], sort=False).transform(
+            lambda s: s.rolling(120, min_periods=20).max())
+        open_t1 = g['open'].shift(-1).apply(pd.to_numeric, errors='coerce') if 'open' in work.columns else pd.Series(np.nan, index=work.index)
+        quiet = max_abs < cls.TRADABLE_MAX_ABS_RET120
+        limit_close = (close >= high - 1e-9) & (dret >= cls.TRADABLE_LIMIT_RET)
+        limit_open = (open_t1 / close - 1.0) >= cls.TRADABLE_LIMIT_OPEN_GAP
+        ok = (~quiet.fillna(False)) & (~limit_close.fillna(False)) & (~limit_open.fillna(False))
+        ok &= np.isfinite(open_t1) & (open_t1 > 0)
+        return ok.reindex(df.index).fillna(False).astype(bool)
 
     def _load_kline(self, start_date: str, end_date: str,
                     max_codes: int = None) -> pd.DataFrame:
@@ -195,7 +239,101 @@ class OOSValidator:
             keep = sorted(df['code'].unique())[:max_codes]
             df = df[df['code'].isin(keep)]
 
+        df = self.adjust_price_breaks(df)
         return df
+
+    # ── 价格序列断裂（除权除息 / 拆股 / 脏数据）────────────────
+    #
+    # kline_cache 存的是不复权日线（core/data_engine.py 的 adjust='none'）。
+    # 送转/拆股/缩股当天 close 会相对前一交易日跳一个数量级 —— 那不是收益。
+    # 2026-12-06 实测：6500 个交易日里 2081 个跳点（0.062%、1511 只），
+    # 单日涨跌超 50% 的点 29 个。任何 20 日动量类因子只要跨过跳点，
+    # 就会把一个十几倍的价格台阶读成动量。
+    # 一处具体后果：池内 20 日动量最弱 top10、T+1 开买、持 4 日，
+    # 含跳点时净 +2.58%/笔(t=2.42)，剔除含跳点窗口后只剩 +0.40%/笔(t=1.64)。
+    # 因此在因子计算之前把跳点清空：跳点当日那根不参与任何因子，
+    # 跨过跳点的滚动窗口自动退化成 NaN，而不是被悄悄算成一个天量收益。
+    # 只影响因子与收益的可用性，不改变原始 K 线缓存 —— 缓存是数据源的事实记录。
+
+    _BREAK_LIMIT_TOLERANCE = 0.02
+    # 大台阶（>=45%）：主板/创业板的涨跌停带宽都够不到，直接用 32% 判据。
+    # 不做这一步会漏掉一类真实断裂 —— 1 送 0.5（价格打 1/1.5）落在 33%，
+    # 而主板带宽只有 12%、创业板 22%，两者都判不出来。
+    _BIG_GAP_GROSS = 0.45
+    _BIG_GAP_LIMIT = 0.32
+    # 比例超过 100 倍不可能是送转/拆股，是脏数据。
+    _SPLIT_RATIO_CAP = 100.0
+
+    @classmethod
+    def _board_limit(cls, code: pd.Series) -> pd.Series:
+        """板块涨跌停幅度：创业板/科创板 20%，其余 10%。"""
+        is_growth = code.astype(str).str.startswith(('300', '301', '688', '689', '302'))
+        return pd.Series(np.where(is_growth, 0.20, 0.10), index=code.index, dtype='float64')
+
+    @classmethod
+    def flag_price_breaks(cls, df: pd.DataFrame) -> pd.Series:
+        """标出价格序列断裂点（True = 这一根相对前一根跳了超过涨跌停）。"""
+        if df.empty or not {'code', 'close'} <= set(df.columns):
+            return pd.Series(dtype=bool)
+        code = df['code']
+        close = pd.to_numeric(df['close'], errors='coerce')
+        base = cls._prev_close(close, code)
+        ret = close / base - 1
+        band = cls._board_limit(code) + cls._BREAK_LIMIT_TOLERANCE
+        gross = ret.abs()
+        thr = pd.Series(np.where(gross >= cls._BIG_GAP_GROSS, cls._BIG_GAP_LIMIT, band),
+                        index=ret.index, dtype='float64')
+        return (gross > thr).fillna(False)
+
+    @classmethod
+    def _prev_close(cls, close: pd.Series, code: pd.Series) -> pd.Series:
+        """每只票的「上一个有效收盘价」（与当日隔若干根也能取到）。"""
+        filled = close.groupby(code, sort=False).ffill()
+        return filled.groupby(code, sort=False).shift(1)
+
+    @classmethod
+    def adjust_price_breaks(cls, df: pd.DataFrame) -> pd.DataFrame:
+        """把断裂点之前的行情按断裂比例前复权，让价格序列连续。
+
+        为什么不是「丢掉跳点」：动量是 shift(20)、MA 是 rolling(20/60)，
+        只要滚动窗口里有一根是另一侧的价格，算出来就是垃圾 —— 而丢掉跳点之后，
+        后面 20 根的窗口照样跨过这个洞，问题原样存在。
+        前复权则是把跳点之前的 OHLC 与 volume 同乘一个比例（送转的份额比例），
+        序列在跳点处连续，跳点两侧的数据都还能用，一根都不丢。
+
+        比例 = 跳点当日收盘 / 上一有效收盘。比例超过 100 倍不可能是送转，
+        当作脏数据把那一根丢掉后重算（最多三轮，正常数据一轮就走完）。
+        """
+        if df.empty or not {'code', 'close'} <= set(df.columns):
+            return df
+        # 无断裂时必须原样返回同一个对象：调用方据此跳过无谓的全表拷贝，
+        # 测试也用它钉住「干净面板不被重排索引」。
+        if not cls.flag_price_breaks(df).any():
+            return df
+        work = df.reset_index(drop=True).copy()
+        for _ in range(3):
+            breaks = cls.flag_price_breaks(work)
+            if not breaks.any():
+                return work
+            close = pd.to_numeric(work['close'], errors='coerce')
+            code = work['code']
+            ratio = close / cls._prev_close(close, code)
+            bad = breaks & ~ratio.between(1.0 / cls._SPLIT_RATIO_CAP, cls._SPLIT_RATIO_CAP)
+            if bool(bad.any()):
+                work = work[~bad.to_numpy()].reset_index(drop=True)
+                continue
+            logk = np.log(ratio.where(breaks)).fillna(0.0)
+            tail = logk.iloc[::-1].groupby(code.iloc[::-1], sort=False).cumsum().iloc[::-1]
+            mult = np.exp((tail - logk).to_numpy())
+            for c in ('open', 'high', 'low', 'close'):
+                if c in work.columns:
+                    work[c] = pd.to_numeric(work[c], errors='coerce').to_numpy() * mult
+            # 成交量反向缩放：送转是份额置换，价格乘 k 则股数除 k，
+            # 这样 volume*price 与不变的 amount 三者仍然自洽（amount 是金额事实，不缩放）。
+            if 'volume' in work.columns:
+                work['volume'] = pd.to_numeric(work['volume'], errors='coerce').to_numpy() / mult
+            return work
+        return work
 
     @staticmethod
     def _compute_forward_returns(df: pd.DataFrame, sessions) -> pd.DataFrame:
@@ -242,6 +380,17 @@ class OOSValidator:
             close_tn = close_tn.where(valid_horizon(n) & close_tn.gt(0))
             sell_n = close_tn * (1 - SLIPPAGE) * sell_fee
             df[col] = (sell_n / buy_c - 1) * 100
+
+        # ⑥ 四日持有口径：T+1 开盘买 → T+4 收盘卖（历史实验列）。注意这不是生产纪律——
+        # 生产是 config.yml sell 的 "+2% 止盈 / −2% 止损 / T+3 时间止损"（2026-12-05 曾
+        # 单方面改成 hold_days=4 + −9% 灾难止损，2026-12-07 已回退）。本列只作 IC 衰减对照。
+        # 与 ①③④⑤ 的区别：买入价用 T+1 开盘，不是 T 日收盘 —— 14:50 收盘前出信号、
+        # 次日开盘才成交，用 T 日收盘价买会在回测里凭空拿到一个不可能的成交价。
+        exit_c = g['close'].shift(-4)
+        exit_c = exit_c.where(valid_horizon(4) & exit_c.gt(0))
+        buy_o4 = open_t1 * (1 + SLIPPAGE) * buy_fee
+        sell_o4 = exit_c * (1 - SLIPPAGE) * sell_fee
+        df[RET_HOLD4D] = (sell_o4 / buy_o4 - 1) * 100
         return df
 
     def _compute_kline_factors(self, df: pd.DataFrame,

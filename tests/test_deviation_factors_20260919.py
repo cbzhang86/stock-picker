@@ -113,23 +113,26 @@ class TestDeviationFactors(unittest.TestCase):
         v1 = json.load(io.open(os.path.join(PROJECT_ROOT, 'data', 'weights', 'v1.json'),
                                encoding='utf-8'))
         short = v1['short']
-        for f, w in (('liq_dev', 0.14), ('vol_dev', 0.07)):
+        # 2026-12-07 升级：hot_theme 归零后其余 9 因子按原比例重归一，再施加单因子上限
+        # cap=0.30（liq_dev 触顶后余量按比例回填）。数值来源 data/run_state/_m62.out。
+        for f, w in (('liq_dev', 0.30), ('vol_dev', 0.15806451612903225)):
             self.assertIn(f, short, f'v1.json 缺 {f}')
             self.assertAlmostEqual(short[f], w, msg=f'v1.json {f} 应为 {w}')
         self.assertAlmostEqual(sum(v for v in short.values()
                                    if isinstance(v, (int, float))), 1.0,
                                msg='v1.json short 权重和应为 1.0')
         cfg = io.open(os.path.join(PROJECT_ROOT, 'config.yml'), encoding='utf-8').read()
-        self.assertIsNotNone(re.search(r'(?m)^\s*liq_dev:\s*0\.14', cfg),
-                             'config.yml 缺 liq_dev: 0.14')
-        self.assertIsNotNone(re.search(r'(?m)^\s*vol_dev:\s*0\.07', cfg),
-                             'config.yml 缺 vol_dev: 0.07')
+        self.assertIsNotNone(re.search(r'(?m)^\s*liq_dev:\s*0\.30\b', cfg),
+                             'config.yml 缺 liq_dev: 0.30')
+        self.assertIsNotNone(re.search(r'(?m)^\s*vol_dev:\s*0\.15806451', cfg),
+                             'config.yml 缺 vol_dev: 0.15806451612903225')
         from core.scoring_model import ScoringModel
         sm = ScoringModel()  # 无参数构造 → 加载 v1.json
         w = sm.get_weights('short') if hasattr(sm, 'get_weights') else None
         if w is not None:
-            self.assertAlmostEqual(w.get('liq_dev'), 0.14, msg='生效权重应加载 liq_dev 0.14')
-            self.assertAlmostEqual(w.get('vol_dev'), 0.07, msg='生效权重应加载 vol_dev 0.07')
+            self.assertAlmostEqual(w.get('liq_dev'), 0.30, msg='生效权重应加载 liq_dev 0.30')
+            self.assertAlmostEqual(w.get('vol_dev'), 0.15806451612903225,
+                                   msg='生效权重应加载 vol_dev 0.15806451612903225')
 
     def test_oos_validator_registers(self):
         from core.oos_validator import K_FACTORS

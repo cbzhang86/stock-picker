@@ -372,5 +372,104 @@ class TestTechnicalScoreVec(unittest.TestCase):
         self.assertLessEqual(s.max(), 100.0)
 
 
+class TestPriceBreaks(unittest.TestCase):
+    """价格序列断裂（未复权除权/拆股）的识别与前复权。
+
+    kline_cache 存不复权日线，送转当天 close 会跳一个数量级。
+    若不管，跨过去的 20 日动量会被读成一个天量涨幅 ——
+    2026-12-06 实测：动量最弱 top10 含跳点 +2.58%/笔(t=2.42)，
+    处理掉之后只剩 +0.40%/笔(t=1.64)，「2026 仍为正」是台阶造的假象。
+    """
+
+    @staticmethod
+    def _series(prices, code='600000', start_day=1):
+        rows = [{'code': code, 'date': f'2026-01-{start_day + i:02d}',
+                 'open': px, 'high': px, 'low': px, 'close': px,
+                 'volume': 1e6, 'amount': px * 1e6}
+                for i, px in enumerate(prices)]
+        return pd.DataFrame(rows)
+
+    def test_normal_limit_move_is_not_a_break(self):
+        """主板 10% 涨跌停、创业板 20% 涨跌停都不是断裂"""
+        main = self._series([10.0, 11.0, 12.1, 10.89])          # ±10%
+        gem = self._series([10.0, 12.0, 14.4, 11.52], code='300001')  # ±20%
+        self.assertFalse(OOSValidator.flag_price_breaks(main).any())
+        self.assertFalse(OOSValidator.flag_price_breaks(gem).any())
+
+    def test_split_jump_is_flagged(self):
+        """同日 18 倍的价格台阶（300666 实测）必须被标出"""
+        df = self._series([6.10, 113.58, 123.61, 120.0], code='300666')
+        br = OOSValidator.flag_price_breaks(df)
+        self.assertEqual(list(br), [False, True, False, False])
+
+    def test_mid_magnitude_split_is_flagged(self):
+        """1 送 0.5（价格打 1/1.5 = 33%）也是断裂，主板 12% 带宽判不出来"""
+        df = self._series([15.0, 10.0, 10.1], code='600004')
+        self.assertEqual(list(OOSValidator.flag_price_breaks(df)), [False, True, False])
+
+    def test_adjust_makes_the_series_continuous(self):
+        """前复权后跳点两侧价格连续，且跳点之后的相对关系原样保留"""
+        df = self._series([10.0, 10.2, 10.4, 200.0, 201.0, 202.0])
+        out = OOSValidator.adjust_price_breaks(df)
+        self.assertEqual(len(out), 6, '前复权不丢行')
+        close = out['close'].to_numpy()
+        ret = close[1:] / close[:-1] - 1
+        self.assertLess(abs(ret[2]), 1e-9, f'断裂点当日收益应为 0，实际 {ret[2]:.4f}')
+        self.assertAlmostEqual(close[3], 200.0, places=6, msg='跳点之后的价格不得被改动')
+        self.assertAlmostEqual(close[0], 10.0 * (200.0 / 10.4), places=6,
+                               msg='跳点之前的价格同乘断裂比例')
+        self.assertAlmostEqual(out['volume'].iloc[0], 1e6 / (200.0 / 10.4), places=2,
+                               msg='送转是份额置换：价格乘 k，股数除 k')
+        self.assertAlmostEqual(
+            float(out['volume'].iloc[0] * out['close'].iloc[0]),
+            float(out['amount'].iloc[0]), places=2,
+            msg='复权后 volume*price 必须等于未缩放的 amount')
+
+    def test_no_break_returns_same_object(self):
+        """无断裂时不得改动、不得重排索引（避免无谓拷贝与顺序变化）"""
+        df = self._series([10.0, 10.5, 10.2, 10.8])
+        self.assertIs(OOSValidator.adjust_price_breaks(df), df)
+
+    def test_quiet_large_cap_is_not_mistaken_for_st(self):
+        """窄幅波动的大盘股不是 ST：它正常的 +8% 必须落在 10% 带宽里
+
+        2026-12-06 之前这里写着一条启发式：过去 120 日 |日收益| 最大值 < 7.5%
+        就判为 ST、按 5% + 2% 判断裂。结果平安银行、宝钢这类常年窄幅的票
+        被当成 ST，它们正常的 10% 涨跌停被复权掉 —— 实测残留 5106 个假跳点。
+        判据已改为只看板块带宽，这条测试钉住它不再回来。
+        """
+        quiet = [10.0] * 40 + [10.8]
+        self.assertFalse(OOSValidator.flag_price_breaks(self._series(quiet)).iloc[-1],
+                         '10% 涨跌停不是断裂，不管这只票过去多安静')
+        big = [10.0] * 40 + [13.4]
+        self.assertTrue(OOSValidator.flag_price_breaks(self._series(big)).iloc[-1],
+                        '+34% 超出主板 10% + 2% 的带宽，必须算断裂')
+
+    def test_break_only_affects_that_code(self):
+        """一只票的台阶不得污染同一张面板里的其它票"""
+        a = self._series([10.0, 10.1, 500.0], code='600002')
+        b = self._series([20.0, 20.4, 20.8], code='600003')
+        df = pd.concat([a, b], ignore_index=True)
+        br = OOSValidator.flag_price_breaks(df)
+        self.assertEqual(list(br[br].index), [2])
+        out = OOSValidator.adjust_price_breaks(df)
+        other = out[out['code'] == '600003']['close'].to_numpy()
+        self.assertTrue(np.allclose(other, [20.0, 20.4, 20.8]), '另一只票不得被复权')
+
+    def test_dirty_ratio_is_dropped_not_scaled(self):
+        """比例超出 100 倍的不是送转而是脏数据：不缩放，丢掉脏值"""
+        df = self._series([10.0, 10.1, 10.2, 0.008, 10.3, 10.4])
+        out = OOSValidator.adjust_price_breaks(df)
+        self.assertLess(len(out), len(df), '脏值必须被丢掉，而不是被当成 1:1287 的拆股')
+        self.assertNotIn(0.008, list(out['close']))
+        self.assertTrue(np.all(np.isfinite(out['close'])), '剩余价格必须有限')
+
+    def test_missing_columns_is_a_no_op(self):
+        """列不全时返回空掩码/原帧，不得抛异常"""
+        self.assertEqual(len(OOSValidator.flag_price_breaks(pd.DataFrame({'code': ['1']}))), 0)
+        empty = pd.DataFrame(columns=['code', 'date', 'open', 'close'])
+        self.assertIs(OOSValidator.adjust_price_breaks(empty), empty)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

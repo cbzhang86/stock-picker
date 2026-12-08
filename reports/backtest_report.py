@@ -45,7 +45,8 @@ def generate_backtest_report(result: BacktestResult) -> str:
         lines.append("- **动量(momentum) / 技术(technical) / 量价(volume_price)** 从历史 K 线重算，在回测中有真实方差")
         # 2026-09-18 修正：P0-D 台账模式重写后，组合模拟按策略卖出规则持仓
         # （止盈/止损/T+3 时间止损，严格 T+1），旧文案"T+1 收盘卖出"已失实
-        lines.append("- **仓位模拟**：T+1 开盘买入（open_t1），按策略卖出规则持仓（止盈/止损/T+3 时间止损），"
+        lines.append("- **仓位模拟**：T+1 开盘买入（open_t1），按策略卖出规则持仓"
+                     "（配置项：止盈 / 止损 / T+N 时间止损，2026-12-07 起支持不设止盈与 ATR 自适应止损），"
                      "逐日 mark-to-market 含空仓日，PortfolioOptimizer 分配比例执行")
         lines.append("- **成本口径**：分层滑点（按单笔委托金额分档，最低档万十）+ 佣金万三 + 印花税 0.05%（仅卖出）+ 过户费 0.001%（双向）")
         lines.append("- **胜率和平均 T+1 收益**采用次日开盘买入、同日收盘卖出的代理口径，不符合普通 A 股 T+1，不代表可执行交易；总收益/夏普/回撤来自另一套组合模拟，不能混同。")
@@ -317,7 +318,12 @@ def generate_daily_report(recommendations: List[Dict], mode: str = 'short') -> s
         lines.append(f"  {i}. **{code} {name}** ￥{price:.2f}{alloc_str}")
         lines.append(f"     评分：{score}/100 | 评级：{rating_cn}")
         lines.append(f"     决策：{decision}")
-        lines.append(f"     目标价：￥{target_price:.2f}  止损价：￥{stop_price:.2f}")
+        # 2026-12-07：take_profit=0（不设止盈）时 target_price 为 0，不再渲染成 ￥0.00
+        if target_price and float(target_price) > 0:
+            lines.append(f"     目标价：￥{float(target_price):.2f}（不设止盈，按纪律持有）"
+                         f"  止损价：￥{float(stop_price or 0):.2f}")
+        else:
+            lines.append(f"     不设固定止盈（让盈利跑）  止损价：￥{float(stop_price or 0):.2f}")
 
         # 因子得分
         breakdown = rec.get('breakdown', {})

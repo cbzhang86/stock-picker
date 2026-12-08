@@ -36,6 +36,11 @@ class ShortDeliveryTests(unittest.TestCase):
         self.directory.mkdir(parents=True)
         self.started = datetime(2026, 11, 20, 15, 10)
         self.finished = self.started + timedelta(seconds=10)
+        # _run_eod 在跑子进程前会先确认当日股票池快照可用（否则正式推荐必被
+        # provenance 熔断），这里只测交付校验，快照与配额一律按"已满足"打桩。
+        fresh_universe = patch.object(daily_job, '_ensure_universe_snapshot', return_value=True)
+        fresh_universe.start()
+        self.addCleanup(fresh_universe.stop)
 
     def record(self, name, at=None, status='reference', cutoff=None):
         content = '# 本次简报\n'
@@ -89,7 +94,7 @@ class ShortDeliveryTests(unittest.TestCase):
         log_dir = self.root / 'logs'
         console = io.StringIO()
 
-        def child(script, args, *, output_sink):
+        def child(script, args, *, output_sink, extra_env=None):
             output_sink('误引旧文件 short_20261119_briefing.md\n')
             output_sink(CHILD_RESULT_PREFIX + json.dumps(reference) + '\n')
             return 0

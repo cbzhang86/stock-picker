@@ -68,6 +68,12 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
     run_id = os.environ.get('V5_SCHEDULER_RUN_ID')
     if not run_id:
         return recommendations
+    # 2026-12-08：daily_job 的 14:46 链路会自己注入 run_id（宽松模式），
+    # 上限审计入口 run_v5_production.py 不设这个变量 → 保持严格。
+    # 宽松模式下「证据写失败」与「快照不具备正式决策资格」都只记录、
+    # 不把推荐替换成 skip_reason：那条链路本来就是影子/参考交付，
+    # 让证据缺失反过来吃掉整份简报，等于用次要问题否决主要产出。
+    strict = os.environ.get('V5_EVIDENCE_STRICT', '1') != '0'
     scheduled = os.environ.get('V5_SCHEDULED_DATE')
     try:
         if frame is None or frame.empty or received is None:
@@ -148,12 +154,21 @@ def _persist_scheduler_quote_frame(frame, received, recommendations, model_rows=
                 logger.error('模型挑战者因子矩阵保存失败（不影响简报）: %s', exc)
         if not decision_eligible and any(rec.get('code') for rec in recommendations):
             status = recommendations[0].get('data_source_status') if recommendations else None
-            return [{'skip_reason': '生产快照不具备正式决策资格：' + str(eligibility_reason),
-                     'data_source_status': status, **evidence}]
+            if strict:
+                return [{'skip_reason': '生产快照不具备正式决策资格：' + str(eligibility_reason),
+                         'data_source_status': status, **evidence}]
+            logger.warning('生产快照不具备正式决策资格（宽松模式，仅记录）: %s',
+                           eligibility_reason)
+            evidence['evidence_eligibility_blocked'] = str(eligibility_reason)
         return recommendations
     except Exception as exc:
-        logger.error('生产同时间行情证据写入失败，正式推荐熔断: %s', exc)
         status = recommendations[0].get('data_source_status') if recommendations else None
+        if not strict:
+            logger.error('生产同时间行情证据写入失败（宽松模式，仅记录）: %s', exc)
+            for recommendation in recommendations:
+                recommendation['evidence_error'] = str(exc)[:200]
+            return recommendations
+        logger.error('生产同时间行情证据写入失败，正式推荐熔断: %s', exc)
         return [{'skip_reason': '生产快照证据熔断：' + str(exc), 'data_source_status': status}]
 
 

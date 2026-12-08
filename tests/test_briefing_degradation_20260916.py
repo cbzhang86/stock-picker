@@ -90,12 +90,15 @@ class TestBriefingDegradationBanner(unittest.TestCase):
         """必须把"接口不可用"翻译成"影响了多少因子权重" """
         text = self._render([_rec()], _quota_exhausted_snapshot())
         self.assertRegex(text, r'受影响因子权重合计约 \d+%')
-        # hot_theme 0.50 + capital_flow 0.15 + technical 0.16 + fundamental/valuation
-        # 取到的是生效权重，断言其显著大于 0 且不超过 100%
+        # 取到的是生效权重。2026-12-07 hot_theme 归零后，受影响面只剩
+        # capital_flow 2.3% + technical 4.5%（约 7%），因此下限相应下调，
+        # 但仍必须 > 0（= 真的把接口不可用翻译成了权重占比，不是空话）。
         m = re.search(r'受影响因子权重合计约 (\d+)%', text)
-        self.assertGreater(int(m.group(1)), 30)
+        self.assertGreater(int(m.group(1)), 0)
         self.assertLessEqual(int(m.group(1)), 100)
-        self.assertIn('谨慎参考', text)
+        # 「降级因子权重占比偏高…请谨慎参考」是 share>=30% 才出的强警示；
+        # hot_theme 归零后受影响面约 7%，此处只要求顶层降级警示仍在。
+        self.assertIn('数据源降级警示', text)
 
     def test_whole_market_source_failure_says_all_factors(self):
         snap = dict(_quota_exhausted_snapshot())

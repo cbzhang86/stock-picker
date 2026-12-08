@@ -204,8 +204,9 @@ class TestDynamicMinScoreWiring(unittest.TestCase):
         raw = (cfg.get('short_term', {}).get('buy', {}) or {}).get(
             'dynamic_min_score')
         self.assertIsNotNone(raw, 'config.yml 缺 dynamic_min_score（覆盖通道是死的）')
+        # 2026-12-07 重标：hot_theme 归零后分数整体上移约 20 分
         self.assertEqual({k: int(v) for k, v in raw.items()},
-                         {'强市': 65, '中性市': 70, '弱市': 75, '极差市': 75})
+                         {'强市': 76, '中性市': 77, '弱市': 78, '极差市': 78})
 
 
 if __name__ == '__main__':

@@ -43,6 +43,13 @@ PREWARM_START = time(14, 25)
 PREWARM_END = time(14, 45)
 MAX_PREWARM_ATTEMPTS = 2
 KLINE_PREWARM_TIMEOUT_SECONDS = 900
+"""日常增量批的超时：单日全市场 bulk 实测 100.9 秒，900 秒留 8 倍余量。"""
+KLINE_COLD_START_TIMEOUT_SECONDS = 3600
+"""冷启动批的宽上限：一批 300 只逐票约 402 秒 + 一次 bulk 单日前滚约 101 秒
+≈ 503 秒，3600 秒容得下登录态降级后的单进程重试与慢盘波动；
+分批本身已保证单批远小于 900 秒，这一层只是兜底。"""
+KLINE_COLD_START_MAX_BATCHES = 40
+"""冷启动当天的批次数上限：5222 只 / 300 只一批 ≈ 18 批，留一倍余量。"""
 POSTCLOSE_PREWARM_START = time(15, 10)
 POSTCLOSE_PREWARM_END = time(16, 0)
 ACCEPTANCE_TRADING_DAYS = 5
@@ -71,6 +78,25 @@ def _atomic_json(path, value):
             pass
 
 
+def _merge_receipt(path, day, overlay):
+    """保留预热带自己写的字段，再叠加守护进程的判定结果。
+
+    预热脚本会写 bars/started_at/sources/errors/deep_coverage，守护进程只
+    负责 attempts/success/exit_code/reason。直接覆盖会把诊断信息丢掉。
+    """
+    try:
+        value = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        value = None
+    merged = dict(value) if isinstance(value, dict) and value.get('date') == day else {}
+    merged.update(overlay)
+    merged.setdefault('version', 1)
+    merged.setdefault('success', False)
+    if type(merged.get('attempts')) is not int or merged['attempts'] < 0:
+        merged['attempts'] = 1
+    return merged
+
+
 def _load_prewarm_state(path, day):
     path = Path(path)
     if not path.is_file():
@@ -90,6 +116,30 @@ def _load_prewarm_state(path, day):
             not isinstance(value.get('success'), bool)):
         raise ValueError('预热状态字段无效')
     return value
+
+
+def _cold_start_partial(value):
+    """回执是否处于「冷启动分批未跑完」状态。"""
+    if not isinstance(value, dict):
+        return False
+    if value.get('partial') is True:
+        return True
+    progress = value.get('progress')
+    if not isinstance(progress, dict):
+        return False
+    remaining = progress.get('remaining_codes')
+    return type(remaining) is int and remaining > 0
+
+
+def _kline_prewarm_timeout(state_path, day):
+    """冷启动批走宽上限，日常增量批继续受 900 秒约束。"""
+    try:
+        value = _load_prewarm_state(state_path, day)
+    except Exception:
+        return KLINE_PREWARM_TIMEOUT_SECONDS
+    if _cold_start_partial(value):
+        return KLINE_COLD_START_TIMEOUT_SECONDS
+    return KLINE_PREWARM_TIMEOUT_SECONDS
 
 
 def _fresh_universe(root, now):
@@ -113,25 +163,46 @@ def _kline_required_date(now):
     return last_trading_day_readonly(now.date() - timedelta(days=1))
 
 
+KLINE_CACHE_NAMES = ('v5_kline_factor_cache.db', 'v5_kline_cache.db')
+
+
+def _kline_cache_paths(root):
+    """按优先级返回候选日线库；只在首选库缺失或不可读时回落到旧库。"""
+    return [Path(root) / 'data' / 'cache' / name for name in KLINE_CACHE_NAMES]
+
+
 def _kline_cache_status(root, now, universe):
     """Return measured BaoStock cache coverage for the latest completed day."""
     from core.v5_kline_cache import read_snapshots
-    from scripts.prewarm_v5_kline import factor_history_ready
+    from scripts.prewarm_v5_kline import factor_history_ready, history_deep_enough
     required = _kline_required_date(now)
     codes = tuple(universe.get('codes') or ()) if universe else ()
     if required is None or not codes:
         return {'sufficient': False, 'required_date': None, 'codes': len(codes),
-                'ready': 0, 'coverage': 0.0}
-    frames = read_snapshots(
-        Path(root) / 'data' / 'cache' / 'v5_kline_cache.db', as_of=now,
-        required_date=required, start_date=(required - timedelta(days=220)).isoformat(),
-        source='baostock')
+                'ready': 0, 'deep': 0, 'coverage': 0.0, 'deep_coverage': 0.0}
+    start = (required - timedelta(days=220)).isoformat()
+    frames, inspected = {}, None
+    for path in _kline_cache_paths(root):
+        if not path.is_file():
+            continue
+        try:
+            frames = read_snapshots(path, as_of=now, required_date=required,
+                                    start_date=start, source='baostock')
+        except Exception:
+            continue
+        if frames:
+            inspected = path
+            break
     ready = sum(factor_history_ready(frames.get(str(code).zfill(6)), 'baostock')
                 for code in codes)
+    deep = sum(history_deep_enough(frames.get(str(code).zfill(6))) for code in codes)
     coverage = ready / len(codes)
-    return {'sufficient': coverage >= 0.80,
+    deep_coverage = deep / len(codes)
+    return {'sufficient': coverage >= 0.80 and deep_coverage >= 0.80,
             'required_date': required.isoformat(), 'codes': len(codes),
-            'ready': ready, 'coverage': coverage}
+            'ready': ready, 'deep': deep, 'coverage': coverage,
+            'deep_coverage': deep_coverage,
+            'db': str(inspected) if inspected else None}
 
 
 def _load_calendar_refresh_state(path, day):
@@ -263,7 +334,10 @@ def kline_prewarm_decision(now, *, root=ROOT, state_path=KLINE_PREWARM_STATE,
     if saved.get('success'):
         return 'kline_prewarm_state_error', '预热状态声称成功但日线覆盖不足'
     attempts = saved['attempts']
-    if attempts >= MAX_PREWARM_ATTEMPTS:
+    # 冷启动分批续跑一天要跑十几批，用批次数上限；日常增量仍只给 2 次。
+    limit = (KLINE_COLD_START_MAX_BATCHES if _cold_start_partial(saved)
+             else MAX_PREWARM_ATTEMPTS)
+    if attempts >= limit:
         return 'kline_prewarm_attempts_exhausted', attempts
     finished = saved.get('finished_at_beijing')
     if finished:
@@ -372,9 +446,10 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
         if kline_action == 'kline_prewarm_run':
             if kline_prewarm_fn is None:
                 from scripts.v5_shadow_job import run_job
+                timeout_seconds = _kline_prewarm_timeout(
+                    kline_prewarm_state, now.date())
                 kline_prewarm_fn = lambda: run_job(
-                    'kline', root=root,
-                    timeout_seconds=KLINE_PREWARM_TIMEOUT_SECONDS)
+                    'kline', root=root, timeout_seconds=timeout_seconds)
             code = kline_prewarm_fn()
             checked = now_fn()
             try:
@@ -387,11 +462,12 @@ def daemon_tick(now=None, *, root=ROOT, receipts_dir=RECEIPTS, logs_dir=LOGS,
                     '预热结束后日线成交额历史覆盖仍不足80%')
             success = bool(code == 0 and status and status.get('sufficient'))
             required_date = (status or {}).get('required_date') or now.date().isoformat()
-            saved = {'version': 1, 'date': required_date,
-                     'attempts': kline_detail, 'success': success,
-                     'finished_at_beijing': checked.isoformat(),
-                     'exit_code': code, 'coverage': status,
-                     'reason': reason if code == 0 else f'kline_prewarm_exit_{code}'}
+            saved = _merge_receipt(kline_prewarm_state, required_date, {
+                'date': required_date, 'attempts': kline_detail, 'success': success,
+                'finished_at_beijing': checked.isoformat(),
+                'exit_code': code, 'coverage': status,
+                'status': 'written' if success else 'failed',
+                'reason': reason if code == 0 else f'kline_prewarm_exit_{code}'})
             _atomic_json(kline_prewarm_state, saved)
             return 'kline_prewarm', saved
         if kline_action is not None:

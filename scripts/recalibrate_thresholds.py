@@ -40,19 +40,22 @@ PANEL_CACHE = os.path.join(PROJECT_ROOT, 'data', 'cache',
                            '_tmp_panel_2023-10_2026-09.pkl')
 # 档位标签与 short_term 的 LEVEL_* 常量一致（'强市'/'中性市'/'弱市'），
 # 门槛从短_term.DEFAULT_DYNAMIC_MIN_SCORE 对齐（此处硬编码以便离线运行，测试锁一致性）
-CURRENT_THRESHOLDS = {'强市': 65, '中性市': 70, '弱市': 75,
+CURRENT_THRESHOLDS = {'强市': 76, '中性市': 77, '弱市': 78,
                       # 2026-09-22 修复（缺陷排查 P1-20(c)）：生产确实会产生
                       # '极差市' 档（skip=True），原表缺该键 → 统计与打印显示 '?'。
                       # 其实际生效门槛 = buy.min_score（动态表无该键时回落），
-                      # 即 config.yml 的 75。
-                      '极差市': 75}
+                      # 即 config.yml 的 78。
+                      '极差市': 78}
 MIN_DAYS = 15
 
 W_OLD = {'hot_theme': .42, 'reversal_20d': .42, 'momentum': .03,
          'technical': .03, 'volume_price': .03, 'dragon_tiger': .02}
-W_NEW = {'hot_theme': .55, 'liq_dev': .14, 'reversal_20d': .10, 'vol_dev': .07,
-         'volatility': .06, 'momentum': .02, 'technical': .02,
-         'volume_price': .02, 'dragon_tiger': .01, 'capital_flow': .01}
+W_NEW = {'hot_theme': 0.0, 'liq_dev': 0.30, 'reversal_20d': 0.22580645161290316,
+         'vol_dev': 0.15806451612903225,
+         'volatility': 0.1354838709677419, 'momentum': 0.045161290322580636,
+         'technical': 0.045161290322580636,
+         'volume_price': 0.045161290322580636, 'dragon_tiger': 0.022580645161290318,
+         'capital_flow': 0.022580645161290318}
 # 2026-09-23（审查报告 R2）：改由 core/factor_registry 单一来源派生
 from core.factor_registry import PANEL_FACTORS as _PANEL_FROM_REGISTRY
 PANEL_FACTORS = list(_PANEL_FROM_REGISTRY)

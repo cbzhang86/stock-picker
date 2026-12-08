@@ -83,10 +83,10 @@ class TestDynamicThresholdInvariants(unittest.TestCase):
             self.assertNotEqual(eff, 99, "门槛解析回落到 fallback，档位/键不一致")
 
     def test_default_threshold_table_mapping(self):
-        """默认门槛表映射固定为 强市65 / 中性市70 / 弱市75。"""
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_STRONG], 65)
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_NEUTRAL], 70)
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_WEAK], 75)
+        """默认门槛表映射固定为 强市76 / 中性市77 / 弱市78。"""
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_STRONG], 76)
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_NEUTRAL], 77)
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[LEVEL_WEAK], 78)
         # 极差市按设计不进门槛表（走 skip 全停）
         self.assertNotIn(LEVEL_VERY_WEAK, DEFAULT_DYNAMIC_MIN_SCORE)
 
@@ -98,24 +98,24 @@ class TestDynamicThresholdBands(unittest.TestCase):
         st = ShortTermStrategy(config={"buy": {}})
         return st._assess_market(_make_quotes(values), _make_hot(hot_n), is_backtest=True)
 
-    def test_strong_maps_to_65(self):
+    def test_strong_maps_to_76(self):
         res = self._assess(_STRONG, _HOT[LEVEL_STRONG])
         self.assertEqual(res["level"], LEVEL_STRONG)
         self.assertFalse(res["skip"])
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 65)
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 76)
 
-    def test_neutral_maps_to_70(self):
+    def test_neutral_maps_to_77(self):
         res = self._assess(_NEUTRAL, _HOT[LEVEL_NEUTRAL])
         self.assertEqual(res["level"], LEVEL_NEUTRAL)
         self.assertFalse(res["skip"])
-        # 缺陷1核心：此前 '中性市' 未命中 '中性' 键 → 回落 75；修复后应为 70
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 70)
+        # 缺陷1核心：此前 '中性市' 未命中 '中性' 键 → 回落基准分；修复后应命中本档
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 77)
 
-    def test_weak_maps_to_75(self):
+    def test_weak_maps_to_78(self):
         res = self._assess(_WEAK, _HOT[LEVEL_WEAK])
         self.assertEqual(res["level"], LEVEL_WEAK)
         self.assertFalse(res["skip"])
-        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 75)
+        self.assertEqual(DEFAULT_DYNAMIC_MIN_SCORE[res["level"]], 78)
 
     def test_very_weak_skips(self):
         res = self._assess(_VERY_WEAK, _HOT[LEVEL_VERY_WEAK])
@@ -137,7 +137,7 @@ class TestDynamicThresholdOverride(unittest.TestCase):
         st = ShortTermStrategy(config={"buy": {}})
         dyn = st.buy_cfg.get("dynamic_min_score") or DEFAULT_DYNAMIC_MIN_SCORE
         self.assertIs(dyn, DEFAULT_DYNAMIC_MIN_SCORE)
-        self.assertEqual(dyn[LEVEL_NEUTRAL], 70)
+        self.assertEqual(dyn[LEVEL_NEUTRAL], 77)
 
 
 if __name__ == "__main__":

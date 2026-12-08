@@ -31,6 +31,13 @@ _MEDALS = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣']
 _SOURCE_FACTOR_IMPACT = {
     'akshare_codes': ['全部因子'],       # 代码清单缺失 → 无法选股
     'tencent_quote': ['全部因子'],       # 实时行情缺失 → 无法评分
+    # 2026-12-08：腾讯批次连续两次失败时改走新浪批量接口补回（core/data_engine.py
+    # _fetch_sina_quotes）。新浪只给价格/成交量额/买卖一，**不给**换手率、量比、
+    # PE/PB、总市值/流通市值（一律 None，不伪造），因此这些字段派生的因子会被判中性：
+    # size（总市值分位）、valuation_fundamental（PE/PB）、liquidity（换手率）。
+    # 日线派生因子（liq_dev/vol_dev/volatility/momentum/…）仍然可用，因为成交额与
+    # 成交量新浪是有的，所以不登记为“全部因子”。
+    'sina_quote': ['size', 'valuation_fundamental', 'liquidity'],
     # 2026-09-19（全项目深查 P1-2）：K 线派生的因子不止 technical/volume_price/momentum
     # ——2026-09-19 方案G 启用的 liq_dev / vol_dev / volatility 同源（都依赖
     # kline_df 的 amount/close 序列），合计权重 0.27。此前未登记 → K 线源故障时
@@ -111,6 +118,30 @@ def _load_briefing_config() -> Dict:
     except Exception as e:
         logger.warning(f"简报读取 config.yml 失败（长线阈值回落默认 65）: {str(e)[:80]}")
         return {}
+
+
+def _sell_rule_text() -> str:
+    """按 config.yml 的 short_term.sell 生成纪律文案（2026-12-07）。
+
+    此前这里硬编码「T+1 开盘 +2% 止盈 / -2% 止损 / T+3」，改纪律后必然失实。
+    现在统一从配置渲染：take_profit<=0 = 不设止盈；stop_mode=atr = 自适应止损。
+    读取失败时回落到当前生产口径（不设止盈 / ATR 自适应 / T+5）。
+    """
+    try:
+        cfg = _load_briefing_config() or {}
+        sell = ((cfg.get('short_term') or {}).get('sell') or {})
+        tp = float(sell.get('take_profit', 0) or 0)
+        td = int(sell.get('time_stop_days', 5) or 5)
+        mode = str(sell.get('stop_mode', 'atr') or 'atr')
+        if mode == 'atr':
+            mult = float(sell.get('atr_mult', 4.0) or 4.0)
+            sl_txt = f"止损 {mult:.1f}×ATR（自适应）"
+        else:
+            sl_txt = f"止损 {abs(float(sell.get('stop_loss', -0.02) or -0.02)):.0%}"
+        tp_txt = f"{tp:.0%} 止盈 / " if tp > 0 else "不设止盈 / "
+        return f"买入后 T+{td} 时间止损；{tp_txt}{sl_txt}"
+    except Exception:
+        return "买入后 T+5 时间止损；不设止盈 / 止损 4.0×ATR（自适应）"
 
 
 def generate_market_briefing(recommendations: List[Dict],
@@ -478,7 +509,7 @@ def generate_market_briefing(recommendations: List[Dict],
     # ── 底部说明 ──
     lines.append("=" * 45)
     if mode == 'short':
-        lines.append("  💡 短线：T+1 开盘 ⬆️+2% 止盈 / ⬇️-2% 止损 / ⏳T+3 时间止损")
+        lines.append(f"  💡 短线：{_sell_rule_text()}")
     else:
         lines.append("  💡 长线：⏳3-6 个月，按月跟踪 🧭北向 + 📊季报")
     lines.append(f"  ⏰ 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")

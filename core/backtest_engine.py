@@ -575,8 +575,8 @@ class BacktestEngine:
     def _limit_pct(code: str) -> float:
         """涨跌停幅度（2026-09-18 审查 P2-2）：与 risk_filter/策略口径一致。"""
         c = str(code).zfill(6)
-        if c.startswith(('300', '301', '688', '689')):
-            return 0.20          # 创业板/科创板 20cm
+        if c.startswith(('300', '301', '688', '689', '302')):
+            return 0.20          # 创业板/科创板 20cm（302 = 深市新代码段，例 302132）
         if c.startswith(('4', '8', '92')):
             return 0.30          # 北交所 30cm
         return 0.10              # 主板 10cm
@@ -672,7 +672,13 @@ class BacktestEngine:
         n = len(kline)
         if fill_price is None or fill_price <= 0 or entry_idx is None:
             return None, None, 'invalid_input'
-        tp_price = fill_price * (1 + take_profit)
+        # 2026-12-07（用户 m17234 授权）：take_profit <= 0 / None = 不设止盈。
+        # 用 +inf 表示"永不触发"，而不是把 tp 归零（归零会让每一笔立即止盈）。
+        try:
+            _tp = float(take_profit) if take_profit is not None else 0.0
+        except (TypeError, ValueError):
+            _tp = 0.0
+        tp_price = fill_price * (1 + _tp) if _tp > 0 else float('inf')
         sl_price = stop_price_abs if stop_price_abs is not None \
             else fill_price * (1 + stop_loss)
 
@@ -965,9 +971,11 @@ class BacktestEngine:
             if self.sell_config.get('stop_mode', 'fixed') == 'atr':
                 atr = self._atr_from_kline(kline, entry_idx)
                 if atr is not None:
-                    sl_pct = abs(self.sell_config.get('stop_loss', -0.02))
                     mult = self.sell_config.get('atr_mult', 1.0)
-                    stop_abs = min(fill_price * (1 - sl_pct), fill_price - mult * atr)
+                    # 2026-12-07：ATR 模式 = 纯 ATR 距离 fill - mult×ATR14。
+                    # 旧实现 min(固定价, ATR 价) 会让 ATR 宽止损永远被固定 −2% 压住，
+                    # 实际等于从未启用（实测 _m45/_m62：必须删掉 min 才拿到 +18%~+30%）。
+                    stop_abs = fill_price - mult * atr
             exit_price, _exit_i, exit_reason = self._simulate_exit_path(
                 kline, entry_idx, fill_price,
                 take_profit=self.sell_config.get('take_profit', 0.02),
@@ -1137,7 +1145,11 @@ class BacktestEngine:
             return self._empty_portfolio_result()
 
         # 卖出规则参数（P0-D）
-        tp = float(self.sell_config.get('take_profit', 0.02))
+        # 2026-12-07：take_profit <= 0 = 不设止盈（组合口径下退出判定的 tp_price 用 +inf）。
+        try:
+            tp = float(self.sell_config.get('take_profit', 0.02) or 0.0)
+        except (TypeError, ValueError):
+            tp = 0.0
         sl = float(self.sell_config.get('stop_loss', -0.02))
         max_hold = max(1, int(self.sell_config.get('time_stop_days', 3)))
         # 2026-09-17：原 close_t0_fill（配置为 close_t0 时的填充标志）已随 close_t0 买入
@@ -1152,8 +1164,8 @@ class BacktestEngine:
             # → atr 模式真正生效。此处仅记录口径：止损宽度 =
             # max(atr_mult × ATR14, 固定止损距离)，无前视（只用入场行及之前）。
             logger.info(
-                f"ATR 自适应止损已启用：宽度 = max(atr_mult={atr_mult} × ATR14, "
-                f"固定距离 {self.sell_config.get('stop_loss')})；"
+                f"ATR 自适应止损已启用：止损距离 = atr_mult={atr_mult} × ATR14"
+                f"（2026-12-07 起不再与固定距离 {self.sell_config.get('stop_loss')} 取 min）；"
                 f"K 线窗口已前移 30 日以提供入场前历史（无前视）")
 
         # ── 预拉每笔推荐的 K 线（缓存命中，毫秒级）──
@@ -1378,14 +1390,15 @@ class BacktestEngine:
                     logger.debug(f"卖出顺延 {code}@{d}：一字跌停无法成交")
                     continue
                 fill = pos['fill_price']
-                tp_price = fill * (1 + tp)
-                # 止损线（P2-N）：atr 模式 = min(固定止损价, fill - atr_mult×ATR14)，
-                # 即距离取 max——高波动票止损更宽，下限不低于固定止损。
+                # 2026-12-07：tp<=0 = 不设止盈（+inf 使止盈判定永不触发，让盈利跑）
+                tp_price = fill * (1 + tp) if tp > 0 else float('inf')
+                # 止损线（P2-N，2026-12-07 改）：atr 模式 = fill - atr_mult×ATR14，
+                # 不再与固定止损价取 min（旧写法让 ATR 永远被 −2% 压住 = 等于没启用）。
                 sl_price = fill * (1 + sl)
                 if atr_mode:
                     atr = self._atr_from_kline(klines[pos['key']], row_i)
                     if atr is not None:
-                        sl_price = min(sl_price, fill - atr_mult * atr)
+                        sl_price = fill - atr_mult * atr
                 exit_price, reason = None, None
                 if o <= sl_price:
                     exit_price, reason = o, 'stop_loss_gap'

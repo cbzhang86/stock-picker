@@ -89,17 +89,17 @@ class ScoringModel:
             #  "坐标精修训练期最优解在持有期的收益"，两者是不同口径。）
             # 核心增量 = liq_dev（缩量偏离）0.14 / vol_dev（波动收敛偏离）0.07。
             # 噪声腿保留 0.08（用户决策"不归零"，实证代价 0.031 pp/日）。
-            'capital_flow': 0.01,
+            'capital_flow': 0.022580645161290318,
             'north_flow': 0.00,   # 2024-08 起北向官方停发，仅东财估算口径
-            'momentum': 0.02,
-            'technical': 0.02,
-            'volume_price': 0.02,
-            'hot_theme': 0.55,
-            'liq_dev': 0.14,
-            'reversal_20d': 0.10,
-            'vol_dev': 0.07,
-            'volatility': 0.06,
-            'dragon_tiger': 0.01,
+            'momentum': 0.045161290322580636,
+            'technical': 0.045161290322580636,
+            'volume_price': 0.045161290322580636,
+            'hot_theme': 0.00,
+            'liq_dev': 0.30,
+            'reversal_20d': 0.22580645161290316,
+            'vol_dev': 0.15806451612903225,
+            'volatility': 0.1354838709677419,
+            'dragon_tiger': 0.022580645161290318,
             # 2026-09-21 补登记（守卫测试 test_default_weights_keys_match_v1）：
             # 以下两个零权重键此前只登记在 v1.json 与 config.yml，fallback 层
             # 缺键。`_weights_equivalent` 把缺键当作 0，所以三层"等价性"测试
@@ -300,6 +300,37 @@ class ScoringModel:
                     and not stock_data.get('concept_names'):
                 is_neutral = True
 
+            # 2026-12-08 补：长线三因子此前**完全没有可用性判定**。
+            # 上面那一整段 is_neutral 判据用的全是短线因子名（capital_flow /
+            # size / hot_theme / _peri_map 里的七个），而 long_term 的
+            # fundamental(0.40) / valuation(0.20) / institutional(0.15) 三条腿
+            # 共 0.75 权重从来不走这些分支 —— 数据缺失时它们照样按 50 分计入，
+            # 属于「缺失数据伪装成有效信号」，与 2026-09-19 修掉的那次同构。
+            # 实测依据：data/cache/tdx_fundamentals.db 的 fundamentals 表
+            # 只有 5 只票（600519/300750/002594/600183/002415），
+            # dragon_tiger 与 main_fund_accumulated 在长线路径基本拿不到，
+            # 于是 institutional 实际恒等于 calc_institutional_score() 的 50 分。
+            # 口径：
+            #   fundamental —— 无 roe/eps 且无 pe/pb → 无法算基本面分 → 让渡
+            #   valuation   —— 无 pe 且无 pb → 无法算估值分 → 让渡
+            #   institutional —— 无龙虎榜且无主力净流入 → 恒 50 → 让渡
+            if factor_name == 'fundamental':
+                _has_ratio = (_is_finite_number(stock_data.get('pe'))
+                              or _is_finite_number(stock_data.get('pb')))
+                _has_quality = (_is_finite_number(stock_data.get('roe'))
+                                or _is_finite_number(stock_data.get('eps'))
+                                or bool(stock_data.get('financial_indicators')))
+                if not _has_ratio and not _has_quality:
+                    is_neutral = True
+            if factor_name == 'valuation':
+                if not (_is_finite_number(stock_data.get('pe'))
+                        or _is_finite_number(stock_data.get('pb'))):
+                    is_neutral = True
+            if factor_name == 'institutional':
+                if (stock_data.get('dragon_tiger') is None
+                        and stock_data.get('main_fund_accumulated') is None):
+                    is_neutral = True
+
             # 2026-09-19 补（全项目深查 P1-1）：K 线派生的四个新启用因子
             # （liq_dev / vol_dev / volatility / liquidity）此前不在白名单里，
             # 缺失时 factor_library 返回的中性 50 被当作**真实数据**计入权重，
@@ -445,22 +476,26 @@ class ScoringModel:
         _price_raw = stock_data.get('price', 0)
         price = float(_price_raw) if _is_finite_number(_price_raw) else 0.0
         if mode == 'short':
+            # 2026-12-07 升级（用户 m17234 授权）：take_profit=0 表示**不设止盈**，
+            # 此时 target_price 不再外推（置 0，下游渲染成"不设止盈"）。
+            # stop_mode='atr' 时止损距离 = atr_mult × ATR14 —— 不再与固定距离取 max，
+            # 因为固定 −2% 会把它压回去（旧实现等于 ATR 永不生效）。
             tp = self.sell_config.get('take_profit', 0.02)
+            try:
+                tp = float(tp)
+            except (TypeError, ValueError):
+                tp = 0.02
             sl = abs(self.sell_config.get('stop_loss', -0.02))
-            # P2-N（2026-09-05 审查报告）：波动率自适应止损。
-            # stop_mode='atr' → 止损距离 = max(atr_mult × ATR14, 固定止损距离)：
-            # 高波动票止损更宽（减少噪音止损），下限仍不低于固定止损距离。
-            # 默认 'fixed' 保持历史行为。ATR 缺失（无 K 线）回退固定止损。
             if self.sell_config.get('stop_mode', 'fixed') == 'atr':
                 atr = self._atr14(stock_data)
                 if atr is not None and price > 0:
-                    sl_dist = max(self.sell_config.get('atr_mult', 1.0) * atr, sl * price)
-                    stop_price = round(price - sl_dist, 2)
+                    sl_dist = self.sell_config.get('atr_mult', 1.0) * atr
+                    stop_price = round(max(price - sl_dist, 0.01), 2)
                 else:
                     stop_price = round(price * (1 - sl), 2)
             else:
                 stop_price = round(price * (1 - sl), 2)
-            target_price = round(price * (1 + tp), 2)
+            target_price = round(price * (1 + tp), 2) if tp > 0 else 0.0
         else:
             target_price = round(price * 1.15, 2)   # 长线 +15%
             stop_price = round(price * 0.92, 2)     # 长线 -8%
@@ -644,10 +679,33 @@ class ScoringModel:
             # 从 sell_config 读取，避免 config.yml 调整后简报文案与实际参数脱节
             # （此前此处硬编码 1.02 / 0.98，与 score_stock 中的 sell_config 不一致）
             tp = self.sell_config.get('take_profit', 0.02)
-            sl = abs(self.sell_config.get('stop_loss', -0.02))
-            reasoning += (f"短线交易价值。"
-                         f"目标{price*(1+tp):.2f}（+{tp*100:.0f}%止盈），"
-                         f"止损{price*(1-sl):.2f}（-{sl*100:.0f}%止损）。")
+            try:
+                tp = float(tp)
+            except (TypeError, ValueError):
+                tp = 0.02
+            # 2026-12-07：支持"不设止盈 + 持有 N 日"新纪律的文案
+            _hold = self.sell_config.get('time_stop_days', 3)
+            try:
+                _hold = int(_hold)
+            except (TypeError, ValueError):
+                _hold = 3
+            if self.sell_config.get('stop_mode', 'fixed') == 'atr':
+                _atr_m = self.sell_config.get('atr_mult', 1.0)
+                try:
+                    _atr_m = float(_atr_m)
+                except (TypeError, ValueError):
+                    _atr_m = 1.0
+                _stop_txt = f"止损 {_atr_m:.1f}×ATR（自适应）"
+            else:
+                _sl = abs(self.sell_config.get('stop_loss', -0.02))
+                _stop_txt = f"止损{price*(1-_sl):.2f}（-{_sl*100:.0f}%止损）"
+            if tp > 0:
+                reasoning += (f"短线交易价值。"
+                             f"目标{price*(1+tp):.2f}（+{tp*100:.0f}%止盈），"
+                             f"{_stop_txt}，T+{_hold} 时间止损。")
+            else:
+                reasoning += (f"短线交易价值。不设固定止盈（让盈利跑），"
+                             f"{_stop_txt}，T+{_hold} 时间止损。")
         else:
             # 长线止盈止损：config.yml 未提供 long_term.sell 段，沿用既有约定值
             reasoning += (f"中长期配置价值。"

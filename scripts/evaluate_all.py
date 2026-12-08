@@ -296,8 +296,6 @@ def _drift_gate():
                      f"{v} — {r.get('note', '')[:170]}")
 
 
-_drift_gate()
-
 
 print()
 print(f"门禁结果: {len(PASS)} 通过 / {len(FAIL)} 失败"

@@ -339,7 +339,7 @@ class FactorLibrary:
             return 0
         try:
             code6 = str(code).zfill(6)
-            if code6.startswith(('300', '301', '688', '689')):
+            if code6.startswith(('300', '301', '688', '689', '302')):
                 thresh = 19.6
             elif code6.startswith(('43', '83', '87', '88', '92')):
                 thresh = 29.4

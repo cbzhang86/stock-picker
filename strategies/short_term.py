@@ -28,6 +28,7 @@ from core.scoring_model import ScoringModel
 from core.risk_filter import RiskFilter
 from core.portfolio_optimizer import PortfolioOptimizer
 from core.expert_ensemble import ExpertEnsemble, confidence_to_weight_factor
+from core.market_gate import MarketGate
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,12 @@ LEVEL_WEAK = '弱市'
 LEVEL_NEUTRAL = '中性市'
 LEVEL_STRONG = '强市'
 # 动态评分门槛默认表（config: short_term.buy.dynamic_min_score 可覆盖）
+# 2026-12-07 重标：hot_theme 0.55→0 后分数整体上移约 20 分（旧口径每日 TOP1 中位 66.1、
+# ≥75 占 0.0%；新口径 TOP1 中位 85-86、p5=79.4），旧 65/70/75 在新口径下等于不拦截。
+# 实测继续抬高（80/82/84）会单向降低收益（+30.36% → +29.37% → +27.41%），
+# 因为真正的过滤应由宽度闸门承担 → 这里只保留贴近分布 p5 的地板。
 DEFAULT_DYNAMIC_MIN_SCORE = {
-    LEVEL_STRONG: 65, LEVEL_NEUTRAL: 70, LEVEL_WEAK: 75,
+    LEVEL_STRONG: 76, LEVEL_NEUTRAL: 77, LEVEL_WEAK: 78,
 }
 
 
@@ -102,6 +107,11 @@ class ShortTermStrategy(BaseStrategy):
         # 2026-09-17 T5：_enrich_data 写入最近一次动量硬过滤的 before/after/removed，
         # 供 run_context 持久化（运行期信息存档）。None 表示本运行尚未执行过滤。
         self._last_momentum_filter_info = None
+        # 2026-12-07 升级：市场宽度闸门 + 按宽度决定推荐只数（用户 m17234 授权）。
+        # 配置在 buy.market_gate；宽度算不出来时一律放行（不影响既有行为与测试）。
+        self.market_gate = MarketGate(buy_cfg.get('market_gate') or {})
+        self._gate_enabled = bool(self.market_gate.enabled)
+        self._last_gate = None
 
     def run(self, market_data: Dict = None) -> List[Dict]:
         """
@@ -280,6 +290,45 @@ class ShortTermStrategy(BaseStrategy):
                 f"T+1 累计 {killswitch['cum_return']:+.2f}% "
                 f"≤ -{self.killswitch_drawdown*100:.0f}%（不停推，简报提示谨慎参考）")
 
+        # ── 市场宽度闸门（2026-12-07 升级）───────────────────────────────
+        # 宽度 = 当日收盘站上 MA20 的股票占比。依据（_m48/_m58/_m59/_m60/_m62.out）：
+        # 窄宽度区间「怎么调参数都亏」（宽度<30% 的 235 个交易日，最优组合 sharpe −1.16），
+        # 随机挑同样多天数建仓 30 次的 p95 = +14.99%，真实闸门落在 93.3 分位 → 真在挑时机。
+        # 算不出来（K 线缓存缺失/有效票不足）时 open=True 放行，不改变既有行为。
+        _gate = {'open': True, 'breadth': None, 'top_n': None, 'reason': None}
+        if self._gate_enabled:
+            try:
+                _as_of = backtest_date if is_backtest else None
+                if is_backtest and getattr(self.market_gate, '_series', None) is None:
+                    # 回测一次预载整段宽度序列，之后全是查表（首次约 25s，仅一次）
+                    self.market_gate.preload()
+                _gate = self.market_gate.evaluate(_as_of)
+            except Exception as _exc:      # 闸门自身故障绝不能阻断选股
+                logger.warning(f"宽度闸门异常（放行）: {type(_exc).__name__}: {_exc}")
+                _gate = {'open': True, 'breadth': None, 'top_n': None, 'reason': None}
+        self._last_gate = _gate
+        _gate_breadth = _gate.get('breadth')
+        if _gate_breadth is not None:
+            logger.info(f"{_gate.get('reason')}")
+        if not _gate.get('open', True):
+            _gate_reason = (f"市场宽度不足({(_gate_breadth or 0)*100:.1f}% ≤ 闸门)"
+                            f"，今日不建仓")
+            # 与极差市 skip / 拥挤度断路器同构：影子模式照常评分落库但不下发
+            if self.shadow_enabled and not is_backtest:
+                self._shadow_mode = True
+                self._shadow_reason = _gate_reason
+                logger.info(f"影子模式：{_gate_reason} → 照常评分落库（不下发）")
+            else:
+                logger.warning(f"{_gate_reason} → 停推")
+                self._emit_run_context(_run_id, _market, _eff_top_n, _eff_min, _pos_scale,
+                                       _vb_scale, _ls_scale, _killswitch, _recommended, is_backtest)
+                return [{
+                    'market_assessment': market_assessment,
+                    'data_source_status': self.data_engine.get_data_source_summary(),
+                    'skip_reason': _gate_reason,
+                    'market_gate': _gate,
+                }]
+
         # 根据市场环境调整参数（使用局部变量，不修改实例属性）
         # B 方案（2026-09-07 论证后实施）：动态评分门槛——hot_theme 0.50 权重
         # 使评分尺度压缩（非热点票天花板 ≈70），旧 min_score=75（资金权重
@@ -292,11 +341,19 @@ class ShortTermStrategy(BaseStrategy):
             effective_top_n = min(self.top_n, 2)   # 弱市最多推荐2只
         else:
             effective_top_n = self.top_n
+        # 2026-12-07 升级（用户 m17234「按市场情况最多 3 只」）：
+        # 宽度闸门给出该宽度下的合理只数（0.65+→3 / 0.55~0.65→2 / 其余→1），
+        # 再与市场等级上限、配置上限取 min —— 闸门只会收紧，绝不放大。
+        _gate_n = _gate.get('top_n')
+        if _gate_n:
+            effective_top_n = min(effective_top_n, max(1, int(_gate_n)))
         effective_min_score = int(_dyn_min.get(_level, self.min_score))
         _eff_top_n = effective_top_n
         _eff_min = effective_min_score
         logger.info(f"市场({_level}) 动态门槛: 最低评分{effective_min_score} "
-                    f"(配置基准 {self.min_score}), 推荐上限{effective_top_n}")
+                    f"(配置基准 {self.min_score}), 推荐上限{effective_top_n}"
+                    + (f"（宽度 {_gate.get('breadth'):.1%} → 闸门建议 {_gate_n} 只）"
+                       if _gate.get('breadth') is not None and _gate_n else ""))
 
         # 市场状态仓位开关（2026-09-05 评估改进6）：弱市把总仓位压缩到 50%
         # （其余留现金），把低迷月的亏损半径减半而不是指望完全避开——
@@ -750,6 +807,9 @@ class ShortTermStrategy(BaseStrategy):
                 # 2026-09-18 审查补充：拥挤度断路器与分档取值（可追溯）
                 'crowding': getattr(self, '_last_crowding', None)
                             or {'breaker': False, 'reason': None, 'scale': 1.0, 'avg_chg': None},
+                # 2026-12-07：市场宽度闸门（可追溯：当时宽度、是否开闸、建议只数）
+                'market_gate': getattr(self, '_last_gate', None)
+                               or {'open': True, 'breadth': None, 'top_n': None, 'reason': None},
             }
             ctx = {
                 'run_id': run_id,
@@ -872,7 +932,8 @@ class ShortTermStrategy(BaseStrategy):
             kl = src.get('kline_df')
             if kl is not None and len(kl) >= 21 and 'close' in kl.columns:
                 try:
-                    s = pd.to_numeric(kl['close'], errors='coerce').tail(21)
+                    price_col = 'factor_close' if 'factor_close' in kl else 'close'
+                    s = pd.to_numeric(kl[price_col], errors='coerce').tail(21)
                     series_map[rec.get('code')] = s.reset_index(drop=True).pct_change().dropna()
                 except Exception:
                     continue
@@ -1117,7 +1178,7 @@ class ShortTermStrategy(BaseStrategy):
         # 容忍行情源对涨跌幅的四舍五入。
         codes_b = quotes_df['code'].astype(str).str.zfill(6)
         pct_all = quotes_df['pct_chg']
-        is_20cm = codes_b.str.startswith(('300', '301', '688', '689'))
+        is_20cm = codes_b.str.startswith(('300', '301', '688', '689', '302'))
         is_30cm = codes_b.str.startswith(('4', '8', '92'))
         lim_10 = pct_all.where(~is_20cm & ~is_30cm).dropna()
         lim_20 = pct_all.where(is_20cm).dropna()
@@ -1458,12 +1519,13 @@ class ShortTermStrategy(BaseStrategy):
                         code, require_provenance=True, cache_only=True)
                 if kline is not None and not kline.empty and len(kline) >= 20:
                     close = kline['close']
+                    factor_close = kline.get('factor_close', close)
                     high = kline.get('high', close)
                     low = kline.get('low', close)
-                    macd = self.scoring_model.factor_lib.calc_macd_status(close)
+                    macd = self.scoring_model.factor_lib.calc_macd_status(factor_close)
                     stock['macd_status'] = macd
                     stock['kline_df'] = kline
-                    raw_return_20 = (close.iloc[-1] / close.iloc[-20] - 1) * 100
+                    raw_return_20 = (factor_close.iloc[-1] / factor_close.iloc[-20] - 1) * 100
                     with enrich_lock:
                         all_raw_returns[code] = raw_return_20
                     stock['raw_return_20'] = raw_return_20
@@ -1642,15 +1704,31 @@ class ShortTermStrategy(BaseStrategy):
         # 卖出规则从 config 实时读取（避免文档与配置脱节；2026-09-18 审查 P1-2 修复）
         try:
             _sell = (self.config or {}).get('sell') or {}
-            _tp = float(_sell.get('take_profit', 0.02) or 0.02)
+            # 注意：take_profit 允许为 0（= 不设止盈），不能用 `x or 0.02`，
+            # 否则 0 会被当成"未配置"又变回 2%（2026-12-07 修）。
+            _tp_raw = _sell.get('take_profit', 0.02)
+            _tp = 0.02 if _tp_raw is None else float(_tp_raw)
             _sl = float(_sell.get('stop_loss', -0.02) or -0.02)
             _td = int(_sell.get('time_stop_days', 3) or 3)
         except (TypeError, ValueError):
             _tp, _sl, _td = 0.02, -0.02, 3
+        # 2026-12-07：止盈/止损口径改为随配置渲染（take_profit=0 = 不设止盈；
+        # stop_mode=atr 时止损是 atr_mult×ATR 自适应距离，不是固定百分比）。
+        try:
+            _stop_mode = str(_sell.get('stop_mode', 'fixed') or 'fixed')
+            _atr_mult = float(_sell.get('atr_mult', 1.0) or 1.0)
+        except (TypeError, ValueError):
+            _stop_mode, _atr_mult = 'fixed', 1.0
+        if _stop_mode == 'atr':
+            _sl_txt = f"止损 {_atr_mult:.1f}×ATR（自适应）"
+        else:
+            _sl_txt = f"止损 {_sl:.0%}"
+        _tp_txt = f"止盈 {_tp:.0%}" if _tp > 0 else "不止盈"
         return (f"短线尾盘策略: 目标当日连续竞价尾盘（14:50，14:57 前）供人工决定买入，"
                 f"目标下一交易日卖出；停牌或无法成交时保留未成交并延后。"
                 f"旧 backtest 口径为次日开盘买入，与该目标不一致；"
-                f"其配置参数（止盈 {_tp:.0%} / 止损 {_sl:.0%} / "
+                f"其配置参数（{_tp_txt} / {_sl_txt} / "
                 f"T+{_td} 时间止损）不是已验证的次日退出方案。"
                 f"实际生效因子权重: {weight_desc}。"
-                f"含市场环境评估，极差市自动跳过。")
+                f"含市场环境评估，极差市自动跳过；"
+                f"市场宽度不足时整日不建仓（宽度闸门 breadth_min 可配）。")
