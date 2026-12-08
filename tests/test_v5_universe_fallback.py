@@ -42,6 +42,46 @@ class UniverseFallbackTests(unittest.TestCase):
         self.assertEqual(engine._universe_provenance['snapshot_id'], 'fresh-id')
         self.assertEqual(engine._universe_provenance['observed_at'], observed)
 
+    def test_codes_cache_provenance_restores_traceable_snapshot(self):
+        # 2026-12-07：prewarm_v5_universe.py 碰上 akshare 抖动时（当天 14:46 与
+        # 14:48 连续两次 exit 1），股票池退化成 codes_cache。只要缓存里带着
+        # 真实的采集时间与来源，就还原成一份可追溯快照，别直接熔断。
+        import json
+        import os
+        import tempfile
+        from datetime import datetime
+        engine = DataEngine.__new__(DataEngine)
+        engine._all_codes = None
+        engine._update_source_status = Mock()
+        now = datetime(2026, 12, 7, 14, 46)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'codes_cache.json')
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump({'date': now.strftime('%Y-%m-%d'), 'codes': ['600000', '000001'],
+                           'count': 2, 'observed_at': now.isoformat(timespec='seconds'),
+                           'source': 'codes_cache'}, fh)
+            engine._codes_cache_path = lambda: path
+            with patch('core.data_engine.datetime') as fake_dt:
+                fake_dt.now.return_value = now
+                fake_dt.fromisoformat = datetime.fromisoformat
+                provenance = engine._codes_cache_provenance()
+        self.assertEqual(provenance['codes'], ['600000', '000001'])
+        self.assertEqual(provenance['source'], 'codes_cache')
+        self.assertTrue(provenance['snapshot_id'].startswith('codes_cache:'))
+
+    def test_codes_cache_provenance_absent_for_old_or_bare_cache(self):
+        # 缺观测时间（老格式）或超过 30 分钟一律不还原：宁可熔断，也不编造时点。
+        import json
+        import os
+        import tempfile
+        engine = DataEngine.__new__(DataEngine)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'codes_cache.json')
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump({'date': '2026-12-07', 'codes': ['600000'], 'count': 1}, fh)
+            engine._codes_cache_path = lambda: path
+            self.assertIsNone(engine._codes_cache_provenance())
+
     def test_missing_volume_ratio_is_not_fabricated(self):
         self.assertIsNone(DataEngine._positive_float_opt(None))
         self.assertIsNone(DataEngine._positive_float_opt('0'))

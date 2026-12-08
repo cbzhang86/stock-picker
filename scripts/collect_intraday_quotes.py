@@ -17,7 +17,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
                    scheduler_run_id=None, decision_eligible=None,
-                   require_row_receipts=False):
+                   require_row_receipts=False, volume_unit='source_native_unknown'):
     required = {'code', 'quote_time', 'price', 'volume', 'amount',
                 'bid1_price', 'bid1_qty_raw', 'ask1_price', 'ask1_qty_raw'}
     if frame is None or frame.empty or not required <= set(frame.columns):
@@ -37,6 +37,8 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
         raise ValueError('调度运行标识无效')
     if decision_eligible is not None and type(decision_eligible) is not bool:
         raise ValueError('决策时点资格必须为布尔值或空')
+    if not isinstance(volume_unit, str) or not volume_unit.strip():
+        raise ValueError('成交量单位无效')
     def optional_number(value, label):
         if value is None:
             return None
@@ -111,7 +113,7 @@ def store_snapshot(path, frame, received_at, *, universe_snapshot=None,
             (received_at,source,expected_codes,received_codes,volume_unit,amount_unit,depth_unit,
              scheduler_run_id,decision_eligible) VALUES (?,?,?,?,?,?,?,?,?)''',
                      (received_at.isoformat(), 'tencent_quote', expected, len(records),
-                      'source_native_unknown', 'CNY_from_10000_CNY', 'source_native_unknown',
+                      volume_unit, 'CNY_from_10000_CNY', 'source_native_unknown',
                       scheduler_run_id, None if decision_eligible is None else int(decision_eligible)))
         conn.executemany('''INSERT INTO intraday_quotes_v5
             (received_at,code,source_time,quote_received_at,name,price,pre_close,open,high,low,

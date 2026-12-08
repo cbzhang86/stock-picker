@@ -85,14 +85,19 @@ class DataQualityMonitor:
             provenance = bars.attrs.get('v5_provenance') or {}
             retrieved = pd.to_datetime(provenance.get('retrieved_at'), errors='coerce')
             if (not provenance.get('source') or not provenance.get('snapshot_id') or provenance.get('adjustment') != 'none' or
+                    provenance.get('return_reference') != 'provider_preclose' or
                     pd.isna(retrieved) or retrieved > pd.Timestamp(decision_time)):
-                return f"{rec.get('code', '')} 日线来源或可用时间不可验证"
+                return f"{rec.get('code', '')} 日线来源、公司行为参考价或可用时间不可验证"
             dates = pd.to_datetime(bars['date'], errors='coerce')
             if dates.isna().any() or dates.duplicated().any() or dates.empty or dates.max().date() != required_date:
                 return f"{rec.get('code', '')} 日线未覆盖最近完整交易日"
             actual = set(dates.dt.date)
             if any(day not in actual for day in expected):
                 return f"{rec.get('code', '')} 最近20个交易日缺少日线，无法排除停牌或数据缺失"
+            references = pd.to_numeric(bars.get('preclose'), errors='coerce')
+            if (references is None or references.tail(20).isna().any() or
+                    not (references.tail(20) > 0).all()):
+                return f"{rec.get('code', '')} 最近20个交易日缺少除权参考价"
         return None
 
     @staticmethod

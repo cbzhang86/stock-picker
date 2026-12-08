@@ -40,11 +40,15 @@ def _validated_frame_rows(frame, required_date):
     for row in frame.itertuples(index=False):
         amount = getattr(row, 'amount', None)
         amount = None if amount is None or pd.isna(amount) else float(amount)
+        preclose = getattr(row, 'preclose', None)
+        preclose = None if preclose is None or pd.isna(preclose) else float(preclose)
         if amount is not None and (not np.isfinite(amount) or amount < 0):
             raise ValueError('成交额无效')
+        if preclose is not None and (not np.isfinite(preclose) or preclose <= 0):
+            raise ValueError('除权参考价无效')
         rows.append((pd.Timestamp(row.date).date().isoformat(), float(row.open),
                      float(row.high), float(row.low), float(row.close),
-                     float(row.volume), amount))
+                     float(row.volume), amount, preclose))
     return rows
 
 
@@ -59,7 +63,11 @@ def _ensure_schema(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS kline_bars_v5 (
         snapshot_id TEXT NOT NULL REFERENCES kline_snapshots_v5(snapshot_id), date TEXT NOT NULL,
         open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
-        volume REAL NOT NULL, amount REAL, PRIMARY KEY(snapshot_id,date))''')
+        volume REAL NOT NULL, amount REAL, preclose REAL,
+        PRIMARY KEY(snapshot_id,date))''')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(kline_bars_v5)')}
+    if 'preclose' not in columns:
+        conn.execute('ALTER TABLE kline_bars_v5 ADD COLUMN preclose REAL')
 
 
 def append_snapshots(path, frames, *, source, retrieved_at, required_date):
@@ -94,7 +102,9 @@ def append_snapshots(path, frames, *, source, retrieved_at, required_date):
             conn.execute('INSERT INTO kline_snapshots_v5 VALUES (?,?,?,?,?,?,?,?)',
                          (snapshot_id, code, str(source), retrieved_at.isoformat(),
                           required_date.isoformat(), 'none', volume_unit, amount_unit))
-            conn.executemany('INSERT INTO kline_bars_v5 VALUES (?,?,?,?,?,?,?,?)',
+            conn.executemany('''INSERT INTO kline_bars_v5
+                (snapshot_id,date,open,high,low,close,volume,amount,preclose)
+                VALUES (?,?,?,?,?,?,?,?,?)''',
                              [(snapshot_id, *row) for row in rows])
             result[code] = snapshot_id
     return result
@@ -113,7 +123,10 @@ def read_snapshots(path, *, as_of, required_date, start_date, source):
         return {}
     if not isinstance(as_of, datetime) or as_of.tzinfo is not None or not source:
         raise ValueError('批量日线读取参数无效')
-    query = '''WITH ranked AS (
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as probe:
+        bar_columns = {row[1] for row in probe.execute('PRAGMA table_info(kline_bars_v5)')}
+    preclose_select = 'b.preclose' if 'preclose' in bar_columns else 'NULL AS preclose'
+    query = f'''WITH ranked AS (
         SELECT *, ROW_NUMBER() OVER (
             PARTITION BY code ORDER BY retrieved_at DESC,snapshot_id DESC) AS rn,
             COUNT(*) OVER (PARTITION BY code,retrieved_at) AS same_time
@@ -122,7 +135,7 @@ def read_snapshots(path, *, as_of, required_date, start_date, source):
     )
     SELECT r.code,r.snapshot_id,r.source,r.retrieved_at,r.adjustment,
            r.volume_unit,r.amount_unit,r.same_time,
-           b.date,b.open,b.high,b.low,b.close,b.volume,b.amount
+           b.date,b.open,b.high,b.low,b.close,b.volume,b.amount,{preclose_select}
     FROM ranked r JOIN kline_bars_v5 b ON b.snapshot_id=r.snapshot_id
     WHERE r.rn=1 AND b.date>=? AND b.date<=?
     ORDER BY r.code,b.date'''
@@ -141,7 +154,7 @@ def read_snapshots(path, *, as_of, required_date, start_date, source):
     frames = {}
     columns = ['code', 'snapshot_id', 'source', 'retrieved_at', 'adjustment',
                'volume_unit', 'amount_unit', 'same_time', 'date', 'open',
-               'high', 'low', 'close', 'volume', 'amount']
+               'high', 'low', 'close', 'volume', 'amount', 'preclose']
     if not rows:
         return frames
     data = pd.DataFrame(rows, columns=columns)
@@ -150,14 +163,16 @@ def read_snapshots(path, *, as_of, required_date, start_date, source):
     for code, group in data.groupby('code', sort=False):
         meta = group.iloc[0]
         frame = group[['date', 'open', 'high', 'low', 'close',
-                       'volume', 'amount']].copy()
+                       'volume', 'amount', 'preclose']].copy()
         frame['date'] = pd.to_datetime(frame['date'])
         frame.attrs['v5_provenance'] = {
             'source': meta['source'], 'retrieved_at': meta['retrieved_at'],
             'adjustment': meta['adjustment'],
             'required_date': required_date.isoformat(),
             'snapshot_id': meta['snapshot_id'],
-            'volume_unit': meta['volume_unit'], 'amount_unit': meta['amount_unit']}
+            'volume_unit': meta['volume_unit'], 'amount_unit': meta['amount_unit'],
+            'return_reference': ('provider_preclose' if frame['preclose'].notna().all()
+                                 else 'unverified_previous_row_close')}
         frames[str(code)] = frame
     return frames
 
@@ -183,7 +198,10 @@ def read_snapshot(path, code, *, as_of, required_date, start_date, source=None):
         if len(rows) > 1 and rows[0][2] == rows[1][2]:
             raise ValueError('日线快照采集时间冲突')
         snapshot_id, source, retrieved_at, adjustment, volume_unit, amount_unit = rows[0]
-        df = pd.read_sql_query('''SELECT date,open,high,low,close,volume,amount FROM kline_bars_v5
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(kline_bars_v5)')}
+        preclose = 'preclose' if 'preclose' in columns else 'NULL'
+        df = pd.read_sql_query(f'''SELECT date,open,high,low,close,volume,amount,{preclose}
+            AS preclose FROM kline_bars_v5
             WHERE snapshot_id=? AND date>=? AND date<=? ORDER BY date''', conn,
             params=(snapshot_id, str(start_date), required_date.isoformat()))
     if df.empty:
@@ -191,5 +209,8 @@ def read_snapshot(path, code, *, as_of, required_date, start_date, source=None):
     df['date'] = pd.to_datetime(df['date'])
     df.attrs['v5_provenance'] = {'source': source, 'retrieved_at': retrieved_at,
                                  'adjustment': adjustment, 'required_date': required_date.isoformat(),
-                                 'snapshot_id': snapshot_id, 'volume_unit': volume_unit, 'amount_unit': amount_unit}
+                                 'snapshot_id': snapshot_id, 'volume_unit': volume_unit,
+                                 'amount_unit': amount_unit,
+                                 'return_reference': ('provider_preclose' if df['preclose'].notna().all()
+                                                      else 'unverified_previous_row_close')}
     return df

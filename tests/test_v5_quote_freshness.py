@@ -109,8 +109,11 @@ class QuoteFreshnessTests(unittest.TestCase):
 
     def test_selected_stock_requires_recent_complete_daily_bars(self):
         from datetime import date
-        bars = pd.DataFrame({'date': pd.date_range('2026-10-13', periods=20, freq='B')})
-        bars.attrs['v5_provenance'] = {'source': 'test', 'snapshot_id': 'test-id', 'adjustment': 'none', 'retrieved_at': '2026-11-10T14:49:00'}
+        bars = pd.DataFrame({'date': pd.date_range('2026-10-13', periods=20, freq='B'),
+                             'preclose': [10.0] * 20})
+        bars.attrs['v5_provenance'] = {'source': 'test', 'snapshot_id': 'test-id',
+            'adjustment': 'none', 'return_reference': 'provider_preclose',
+            'retrieved_at': '2026-11-10T14:49:00'}
         rec = [{'code': '600000', '_src': {'kline_df': bars}}]
         sessions = list(bars['date'].dt.date)
         with patch('core.trading_calendar.cached_trading_days_readonly', return_value=sessions):
@@ -122,6 +125,13 @@ class QuoteFreshnessTests(unittest.TestCase):
             missing.attrs = bars.attrs.copy()
             self.assertIsNotNone(DataQualityMonitor.recommendation_kline_reason(
                 [{'code': '600000', '_src': {'kline_df': missing}}], bars['date'].max().date(), self.now))
+            unverified = bars.copy()
+            unverified.attrs = {**bars.attrs, 'v5_provenance': {
+                **bars.attrs['v5_provenance'],
+                'return_reference': 'unverified_previous_row_close'}}
+            self.assertIsNotNone(DataQualityMonitor.recommendation_kline_reason(
+                [{'code': '600000', '_src': {'kline_df': unverified}}],
+                bars['date'].max().date(), self.now))
 
     def test_amount_factor_cannot_use_missing_or_unlabelled_amount(self):
         bars = pd.DataFrame({'amount': [1000.0] * 30})

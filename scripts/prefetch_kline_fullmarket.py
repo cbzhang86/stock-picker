@@ -47,7 +47,7 @@ FRESH_DAYS = 7                   # 缓存里最近 7 天内有数据的票视为
 RECENT_MARK = None               # 运行时计算
 
 
-def _sina_fetch(symbol: str) -> list:
+def _sina_fetch(symbol: str, datalen: int = DATELEN) -> list:
     """新浪日K（与 DataEngine._fetch_kline_sina 同源，但 datalen=600、ma=no）"""
     import requests
     url = ("http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
@@ -59,7 +59,7 @@ def _sina_fetch(symbol: str) -> list:
     _sess.trust_env = False
     try:
         r = _sess.get(url, params={"symbol": symbol, "scale": "240",
-                                   "ma": "no", "datalen": str(DATELEN)},
+                                   "ma": "no", "datalen": str(datalen)},
                       headers={"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"},
                       timeout=15)
     finally:
@@ -129,8 +129,15 @@ def _fresh_codes() -> set:
 
 
 def _write_rows(code: str, rows: list) -> int:
-    conn = sqlite3.connect(KLINE_DB)
+    conn = sqlite3.connect(KLINE_DB, timeout=30)
     try:
+        # 2026-12-05：WAL 卫生。多线程各开连接写入时，若某次 checkpoint 被
+        # 长读事务挡住，WAL 会无限增长（实测涨到 36 GB，磁盘只剩 13 GB，
+        # 之后任何读都要十几秒、integrity_check 直接 database is locked）。
+        # busy_timeout 让写入等待而不是立刻报 locked；autocheckpoint 显式设成
+        # 默认 1000 页，避免被别处连接的设置带偏。
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.executemany(
             "INSERT OR REPLACE INTO kline_cache "
             "(code,date,open,high,low,close,volume,amount) VALUES (?,?,?,?,?,?,?,?)",
@@ -139,6 +146,25 @@ def _write_rows(code: str, rows: list) -> int:
         return len(rows)
     finally:
         conn.close()
+
+
+def _checkpoint_wal(truncate: bool = True) -> None:
+    """把 WAL 内容合并回主库。失败只告警，不影响预取结果。
+
+    2026-12-05 事故：WAL 涨到 36 GB 而主库只有 450 MB，整个 data/cache 的
+    读取都被拖到分钟级。预取是最大的写入方，跑完必须收敛一次。
+    """
+    mode = 'TRUNCATE' if truncate else 'PASSIVE'
+    try:
+        conn = sqlite3.connect(KLINE_DB, timeout=60)
+        try:
+            conn.execute("PRAGMA busy_timeout=60000")
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+            logger.info(f"WAL checkpoint({mode}) -> busy/log/checkpointed = {row}")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"WAL checkpoint 失败（不影响预取结果）: {type(e).__name__}: {e}")
 
 
 def _worker(code: str, results: dict, lock: threading.Lock):
@@ -215,6 +241,7 @@ def main():
     el = time.time() - results['t0']
     logger.info(f"完成: {results['done']} 只 | 成功 {results['ok']} | "
                 f"失败 {results['fail']} | 写入 {results['rows']:,} 行 | 耗时 {el:.0f}s")
+    _checkpoint_wal()
     # 2026-09-22 修复（缺陷排查 P2）：原为"单只失败即整体 rc=1"—— 5000+ 只票的
     # 个别失败属常态，会让周日 daily_job 因偶发失败判为整体失败。
     # 改为按失败率判定（>5% 才视为失败）。

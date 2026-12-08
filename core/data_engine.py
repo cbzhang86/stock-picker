@@ -177,7 +177,8 @@ class DataEngine:
             os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'kline_cache.db'
         )
         self._v5_kline_cache_path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)), 'data', 'cache', 'v5_kline_cache.db'
+            os.path.dirname(os.path.dirname(__file__)), 'data', 'cache',
+            'v5_kline_factor_cache.db'
         )
         if initialize_legacy:
             self._init_kline_cache()
@@ -201,8 +202,18 @@ class DataEngine:
         # 否则周六预取会命中上周缓存 → 写回同样内容 → 数据永不刷新。
         self._prefetch_mode = False
 
-        self.SH_PREFIXES = ('600', '601', '603', '605', '688')
-        self.SZ_PREFIXES = ('000', '001', '002', '003', '300', '301')
+        # 2026-12-08：补上两个在交易却被漏掉的板块前缀 ——
+        #   689（沪市 CDR，例 689009 九号公司-WD）：原先不在 SH_PREFIXES，
+        #       kline_cache 里它活到 2026-12-07（有日线），却进不了股票池，
+        #       全市场行情也拼不出 sh689009，等于永久缺席。
+        #   302（深市新代码段，例 302132 中航成飞）：同理，有日线但在池外。
+        # 920（北交所）**故意不加**：股票池描述固定为「不含北交所」，
+        # 且 kline_cache 里 920% 前缀实测 0 行。
+        # 改这里必须同步板宽口径（risk_filter.BOARD_LIMITS /
+        # factor_library 的 20cm 判定 / backtest_engine._limit_pct /
+        # short_term 的 is_20cm / oos_validator），否则涨跌停宽度会算错。
+        self.SH_PREFIXES = ('600', '601', '603', '605', '688', '689')
+        self.SZ_PREFIXES = ('000', '001', '002', '003', '300', '301', '302')
 
         # 数据源状态追踪
         self._latest_recovery_time = time.time()
@@ -249,6 +260,10 @@ class DataEngine:
         self._source_status = {
             'akshare_codes':     {'available': True,  'last_error': None, 'label': 'A股代码列表'},
             'tencent_quote':     {'available': True,  'last_error': None, 'label': '腾讯实时行情'},
+            # 2026-12-08：全市场行情此前只有腾讯一个源（qt.gtimg.cn 全文仅 2 处），
+            # 单批两次重试都失败时那一批直接丢，覆盖率跌破门槛就熔断成参考简报。
+            # 新浪 hq.sinajs.cn 批量接口实测 800 只 0.46s 可用，登记为备用源。
+            'sina_quote':        {'available': True,  'last_error': None, 'label': '新浪实时行情(备用)'},
             'mootdx_kline':      {'available': True,  'last_error': None, 'label': 'Mootdx K线'},
             'baostock_kline':    {'available': True,  'last_error': None, 'label': 'Baostock K线'},
             'akshare_fund_flow': {'available': True,  'last_error': None, 'label': '主力资金流(同花顺+大单)'},
@@ -726,6 +741,13 @@ class DataEngine:
 
         # Prefer the separately observed, short-lived same-day universe when
         # available. Legacy cache remains a fallback and retains its stale flag.
+        # 2026-12-07：下面的远程拉取成功后，只要这条当日快照缺失就顺手补写一份。
+        # 否则 prewarm_v5_universe.py 一旦碰上 akshare 抖动（2026-12-07 14:46 与
+        # 14:48 连续两次 exit 1），股票池就退化成 codes_cache——那份 JSON 只有
+        # date 与 codes，没有 source/observed_at，universe_provenance_reason 会
+        # 直接判「缺少可追溯的来源、快照或采集时间」，连影子行都不落库。
+        # 补写用的 observed_at 是真实拉取完成时间，不是编出来的时点。
+        _snapshot_missing = True
         try:
             from core.trading_calendar import beijing_now
             from core.v5_universe_cache import read_universe
@@ -735,6 +757,7 @@ class DataEngine:
                 self._all_codes = observed['codes']
                 self._universe_stale = False
                 self._universe_provenance = observed
+                _snapshot_missing = False
                 self._update_source_status('akshare_codes', True)
                 return self._all_codes
         except Exception as exc:
@@ -746,6 +769,11 @@ class DataEngine:
             if cached:
                 self._all_codes = cached
                 self._universe_stale = False
+                # 当日缓存里带着采集时间就能还原成可追溯快照（2026-12-07 加）。
+                # 超过 30 分钟或字段缺失一律返回 None，照旧熔断——不编造时点。
+                provenance = self._codes_cache_provenance()
+                if provenance:
+                    self._universe_provenance = provenance
                 self._update_source_status('akshare_codes', True)
                 return cached
 
@@ -755,16 +783,38 @@ class DataEngine:
                 import akshare as ak
                 df = ak.stock_info_a_code_name()
                 codes = []
+                # 2026-12-08：把「被剔掉的是什么」记成拆解数字。
+                # 起因是股票池在同一周内从 5222 掉到 5031（-3.7%），而快照里只
+                # 有结果没有原因，运维只能靠猜。实测拆解：原始名册 5583 只 →
+                # 前缀白名单外 360 只（其中 920 开头 358 只属北交所，本就不在
+                # 沪深池；302132 / 689009 是漏配前缀，已在本日补齐）→ ST/退市
+                # 192 只（ST 108 / *ST 84，其中 190 只 12-07 仍在正常交易，
+                # 只是名称被交易所改标 ST）→ 最终 5031 只。
+                excluded = {'prefix': 0, 'st': 0, 'empty_name': 0}
                 for _, row in df.iterrows():
                     code = str(row['code']).zfill(6)
-                    name = str(row.get('code_name', ''))
-                    if ('ST' not in name and '退' not in name
-                        and (code.startswith(self.SH_PREFIXES) or code.startswith(self.SZ_PREFIXES))):
-                        codes.append(code)
+                    # akshare 2026-12 起把列名从 code_name 改成 name；两种都认。
+                    # 名字为空一律剔除：宁可少一只，也不要把 ST/退市票当正常票放进股票池。
+                    name = str(row.get('code_name') or row.get('name') or '')
+                    if not name:
+                        excluded['empty_name'] += 1
+                        continue
+                    if 'ST' in name or '退' in name:
+                        excluded['st'] += 1
+                        continue
+                    if not (code.startswith(self.SH_PREFIXES) or code.startswith(self.SZ_PREFIXES)):
+                        excluded['prefix'] += 1
+                        continue
+                    codes.append(code)
+                logger.info(
+                    '股票池名册过滤: 原始 %d 只 → 前缀白名单外 %d / ST或退市 %d / 空名 %d'
+                    ' → 保留 %d 只（不含北交所）',
+                    len(df), excluded['prefix'], excluded['st'], excluded['empty_name'], len(codes))
                 self._all_codes = codes
                 self._universe_stale = False
                 self._write_codes_cache(codes)
-                if scheduled_v5_run:
+                # 排程运行本来就要留档；当日快照缺失时也要补，理由见上方注释。
+                if scheduled_v5_run or _snapshot_missing:
                     try:
                         from core.trading_calendar import beijing_now
                         from core.v5_universe_cache import append_universe
@@ -827,16 +877,56 @@ class DataEngine:
             logger.warning(f"代码缓存读取失败: {str(e)[:80]}")
             return None
 
+    def _codes_cache_provenance(self) -> Optional[dict]:
+        """把当日 codes_cache 还原成一份可追溯的股票池快照记录。
+
+        2026-12-07 加：prewarm_v5_universe.py 依赖 akshare 名册，碰上抖动就连
+        两次 exit 1（当天实测 14:46 与 14:48 各失败一次，109.6 秒 + 107.2 秒），
+        股票池于是退化成 codes_cache。那份 JSON 原本只有 date 与 codes，没有
+        来源与采集时间，universe_provenance_reason 判「缺少可追溯的来源、快照
+        或采集时间」→ 连影子行都不落库。这里只有在缓存**确实是今天采的、且
+        不超过 30 分钟**时才还原（与 read_universe 的 max_age_seconds 同值）；
+        snapshot_id 用 codes_cache:<iso> 这种可回溯串，source 标成
+        codes_cache，跟 universe_v5.db 里的真实快照区分开。
+        """
+        path = self._codes_cache_path()
+        try:
+            if not os.path.exists(path):
+                return None
+            with open(path, 'r', encoding='utf-8') as f:
+                import json as _json
+                data = _json.load(f)
+            raw = data.get('observed_at') or ''
+            source = data.get('source') or ''
+            codes = data.get('codes') or []
+            if not raw or not source:
+                # 老格式缓存（只有 date/codes）还原不了时点，直接判不可追溯，
+                # 不走异常路径，也不用 warning 污染日志。
+                return None
+            observed = datetime.fromisoformat(raw)
+            now = datetime.now()
+            if (observed.date() != now.date() or not source or not codes
+                    or not 0 <= (now - observed).total_seconds() <= 1800):
+                return None
+            return {'codes': codes, 'observed_at': observed, 'source': source,
+                    'snapshot_id': 'codes_cache:' + observed.isoformat(timespec='seconds')}
+        except Exception as exc:
+            logger.warning(f"代码缓存来源还原失败: {str(exc)[:80]}")
+            return None
+
     def _write_codes_cache(self, codes: list):
-        """写本地代码列表缓存"""
+        """写本地代码列表缓存（含来源与采集时间，供 _codes_cache_provenance 还原）"""
         path = self._codes_cache_path()
         try:
             import json as _json
+            now = datetime.now()
             with open(path, 'w', encoding='utf-8') as f:
                 _json.dump({
-                    'date': datetime.now().strftime('%Y-%m-%d'),
+                    'date': now.strftime('%Y-%m-%d'),
                     'codes': codes,
                     'count': len(codes),
+                    'observed_at': now.isoformat(timespec='seconds'),
+                    'source': 'codes_cache',
                 }, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.warning(f"代码列表缓存写入失败: {e}")
@@ -1140,6 +1230,96 @@ class DataEngine:
             self._last_asharehub_call = time.time()
             return self._consume_asharehub_quota()
 
+    # ========== 2b. 实时行情备用源（新浪批量） ==========
+
+    def _fetch_sina_quotes(self, batch, received_at=None):
+        """新浪批量行情，作为腾讯整批失败时的唯一备用路径。
+
+        背景（2026-12-08）：全市场行情此前只有 qt.gtimg.cn 一个源，某一批两次重试
+        都失败时那 400 只直接消失，覆盖率跌破 0.8 就会被 fresh_quotes 熔断，
+        整次尾盘退化成参考简报。实测 hq.sinajs.cn 批量接口 800 只 / 0.46s 可用。
+
+        字段位（逗号分隔，34 段，实测 2026-12-08）：
+          f[0] 名称 / f[1] 今开 / f[2] 昨收 / f[3] 现价 / f[4] 最高 / f[5] 最低
+          f[6] 买一价 / f[7] 卖一价 / f[8] 成交量(股) / f[9] 成交额(元)
+          f[10] 买一量 / f[20] 卖一量 / f[30] 日期(YYYY-MM-DD) / f[31] 时间(HH:MM:SS)
+
+        单位口径（实测 600000 与 000001 双样本）：新浪成交量是「股」，腾讯是「手」，
+        比值恒为 0.01 → 这里必须 ÷100 才能与腾讯同口径，否则 risk_filter 的
+        min_amount / 换手类判据全部放大 100 倍。成交额两源都是元，直接取用。
+
+        明确不伪造的字段：volume_ratio / turnover / pe / pb / 市值 —— 新浪批量接口
+        没有这些，一律 None（下游按「缺失 → 让渡或熔断」处理，不回填 0）。
+        volume_ratio 缺失会让 selected_quote_trade_reason 判「盘口不可验证」，
+        这是有意的降级：宁可出参考简报，也不拿编出来的量比去下单。
+        """
+        from core.trading_calendar import beijing_now
+        if received_at is None:
+            received_at = beijing_now().isoformat()
+        symbols = ['sh' + c if c.startswith(self.SH_PREFIXES) else 'sz' + c for c in batch]
+        rows = []
+        try:
+            resp = _session.get(
+                'http://hq.sinajs.cn/list=' + ','.join(symbols),
+                timeout=15,
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                    # 新浪行情接口要求带上 chenk 或 referer，否则 403。
+                    'Referer': 'https://finance.sina.com.cn',
+                },
+            )
+            resp.encoding = 'gbk'
+        except Exception as exc:
+            self._update_source_status('sina_quote', False, str(exc)[:100])
+            logger.warning('新浪备用行情请求失败: %s', str(exc)[:60])
+            return rows
+        for line in resp.text.strip().split('\n'):
+            if '"' not in line or '=' not in line:
+                continue
+            try:
+                raw = line.split('"')[1].split(',')
+            except IndexError:
+                continue
+            if len(raw) < 32:
+                continue
+            # 停牌票返回全 0 或空串，价格 <=0 直接丢（与腾讯分支同口径）。
+            price = self._safe_float(raw[3])
+            if price <= 0:
+                continue
+            code6 = line.split('=')[0].strip().replace('var hq_str_', '').strip()[2:]
+            pre_close = self._safe_float(raw[2])
+            quote_time = ''
+            if raw[30] and raw[31]:
+                quote_time = raw[30].replace('-', '') + raw[31].replace(':', '')
+            rows.append({
+                'code': code6,
+                'name': raw[0],
+                'price': price,
+                'quote_time': quote_time,
+                'quote_received_at': received_at,
+                'bid1_price': self._safe_float_opt(raw[6]),
+                'bid1_qty_raw': self._safe_float_opt(raw[10]),
+                'ask1_price': self._safe_float_opt(raw[7]),
+                'ask1_qty_raw': self._safe_float_opt(raw[20]),
+                'pct_chg': round((price - pre_close) / pre_close * 100, 2) if pre_close > 0 else None,
+                'pre_close': pre_close,
+                'open': self._safe_float(raw[1]),
+                'high': self._safe_float(raw[4]),
+                'low': self._safe_float(raw[5]),
+                # 新浪 f[8] 是股，腾讯口径是手 → ÷100 对齐（实测比值 0.0100000）
+                'volume': self._safe_float(raw[8]) / 100.0,
+                'amount': self._safe_float(raw[9]),
+                'turnover': None,
+                'volume_ratio': None,
+                'pe': None,
+                'pb': None,
+                'total_market_cap': None,
+                'circulating_market_cap': None,
+            })
+        self._update_source_status('sina_quote', bool(rows),
+                                   None if rows else '返回空列表')
+        return rows
+
     def get_all_quotes(self) -> pd.DataFrame:
         """全市场实时行情快照 — 腾讯API，每批200只，失败自动重试一次"""
         self._recover_sources()
@@ -1157,6 +1337,7 @@ class DataEngine:
             return pd.DataFrame()
 
         results = []
+        sina_batches = 0  # 走新浪备用源补回的批次计数（用于源状态与日志）
         from core.trading_calendar import beijing_now
         # 性能（2026-09-06）：批大小 200 → 400。实测腾讯单请求 400 只与 200 只
         # 耗时相同（~0.28s），批次间 0.1s 节流次数由 26 次降为 13 次，
@@ -1169,6 +1350,7 @@ class DataEngine:
             t_codes = ['sh' + c if c.startswith(self.SH_PREFIXES) else 'sz' + c for c in batch]
 
             time.sleep(0.1)  # 腾讯不封IP，保留少量间隔
+            tencent_ok = False
             for attempt in range(2):
                 try:
                     r = _session.get(f"http://qt.gtimg.cn/q={','.join(t_codes)}", timeout=15)
@@ -1233,6 +1415,7 @@ class DataEngine:
                             'circulating_market_cap': self._safe_float(fields[44]) * 1e8 if len(fields) > 44 and self._safe_float(fields[44]) > 0 else None,
                         })
                     results.extend(batch_results)
+                    tencent_ok = True
                     break  # 仅完整解析成功后合并，避免失败重试产生重复股票
                 except Exception as e:
                     if attempt == 0:
@@ -1240,6 +1423,18 @@ class DataEngine:
                         time.sleep(1.0)
                     else:
                         logger.warning(f"腾讯批次{i}重试仍失败: {str(e)[:60]}")
+
+            # 2026-12-08：腾讯这一批两次都挂了 → 走新浪备用源补回这一批。
+            # 只补失败批，不改变正常路径；补回来的行 volume_ratio/turnover/pe/pb
+            # 均为 None，下游按「缺失 → 让渡或降级为参考简报」处理。
+            if not tencent_ok:
+                fallback_rows = self._fetch_sina_quotes(batch)
+                if fallback_rows:
+                    results.extend(fallback_rows)
+                    sina_batches += 1
+                    logger.warning(f"腾讯批次{i}改用新浪备用源补回 {len(fallback_rows)} 只")
+                else:
+                    logger.error(f"腾讯批次{i}与新浪备用源均失败，本批 {len(batch)} 只缺席")
 
             if (i // batch_size) % 5 == 0:
                 logger.info(f"  行情进度: {min(100, (i+batch_size)*100//total)}% ({len(results)}只)")
@@ -1267,7 +1462,11 @@ class DataEngine:
         # 数据陈旧 ≤1 分钟，与单实例行为一致）
         _QUOTES_CACHE[cache_key] = df
         self._update_source_status('tencent_quote', True)
-        logger.info(f"全市场行情: {len(df)} 只股票")
+        if sina_batches:
+            # 有批次走了备用源：行情仍然可用，但要让人知道「这一天不是单源」。
+            logger.warning(f"全市场行情: {len(df)} 只股票（其中 {sina_batches} 批来自新浪备用源，缺量比/换手/估值字段）")
+        else:
+            logger.info(f"全市场行情: {len(df)} 只股票")
         return df.copy()
 
     # ========== 3. 个股K线（mootdx → Sina → baostock 三源回退） ==========
@@ -1538,12 +1737,26 @@ class DataEngine:
         """为K线DataFrame计算常用技术指标"""
         if df.empty:
             return df
-        # 计算涨跌幅
-        df['pct_chg'] = df['close'].pct_change() * 100
+        close = pd.to_numeric(df['close'], errors='coerce')
+        reference = (pd.to_numeric(df['preclose'], errors='coerce')
+                     if 'preclose' in df else pd.Series(np.nan, index=df.index))
+        verified_reference = (reference.notna().all() and np.isfinite(reference).all()
+                              and (reference > 0).all())
+        if verified_reference:
+            daily_return = close / reference - 1
+            # A synthetic continuous index preserves provider-declared daily
+            # returns across ex-right/ex-dividend reference-price changes while
+            # retaining raw OHLC for execution and reporting.
+            factor_close = (1 + daily_return).cumprod() * 100
+            df['pct_chg'] = daily_return * 100
+            df['factor_close'] = factor_close
+        else:
+            df['pct_chg'] = close.pct_change() * 100
+            df['factor_close'] = close
         # 计算常用技术指标
-        df['ma5'] = df['close'].rolling(5).mean()
-        df['ma10'] = df['close'].rolling(10).mean()
-        df['ma20'] = df['close'].rolling(20).mean()
+        df['ma5'] = df['factor_close'].rolling(5).mean()
+        df['ma10'] = df['factor_close'].rolling(10).mean()
+        df['ma20'] = df['factor_close'].rolling(20).mean()
         # 量比（相对5日均量）
         df['avg_volume_5'] = df['volume'].rolling(5).mean()
         df['volume_ratio'] = df['volume'].fillna(1) / df['avg_volume_5'].replace(0, np.nan)
@@ -1561,7 +1774,7 @@ class DataEngine:
         """
         if df is None or df.empty:
             return df
-        _indicator_cols = {'pct_chg', 'ma5', 'ma10', 'ma20',
+        _indicator_cols = {'pct_chg', 'factor_close', 'ma5', 'ma10', 'ma20',
                            'avg_volume_5', 'volume_ratio'}
         if _indicator_cols.issubset(set(df.columns)):
             return df

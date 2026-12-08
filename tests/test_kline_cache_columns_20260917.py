@@ -100,6 +100,21 @@ class TestKlineCacheColumns(unittest.TestCase):
         for c in _RAW_COLS:
             self.assertIn(c, out.columns)
 
+    def test_provider_preclose_prevents_ex_dividend_jump_from_polluting_factors(self):
+        bars = pd.DataFrame({
+            'date': pd.to_datetime(['2026-07-15', '2026-07-16']),
+            'open': [9.2, 8.9], 'high': [9.4, 9.0], 'low': [9.1, 8.8],
+            'close': [9.31, 8.85], 'preclose': [9.16, 8.89],
+            'volume': [1_000_000, 1_100_000], 'amount': [9_300_000, 9_700_000],
+        })
+        out = self.de._calc_kline_indicators(bars)
+        self.assertAlmostEqual(out['pct_chg'].iloc[-1], (8.85 / 8.89 - 1) * 100)
+        self.assertAlmostEqual(out['factor_close'].iloc[-1] /
+                               out['factor_close'].iloc[-2] - 1,
+                               8.85 / 8.89 - 1)
+        self.assertNotAlmostEqual(out['pct_chg'].iloc[-1],
+                                  (8.85 / 9.31 - 1) * 100)
+
 
 if __name__ == "__main__":
     unittest.main()
