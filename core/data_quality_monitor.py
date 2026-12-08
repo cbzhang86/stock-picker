@@ -41,33 +41,75 @@ class DataQualityMonitor:
             return '不在沪深股票连续竞价时间'
         return None
 
+    # 2026-12-08 方案2：交付复检以快照采集时刻为基准。默认 now 保持旧行为。
+    @staticmethod
+    def _snapshot_baseline(quotes_df, now, as_of=None, max_pipeline_seconds=0):
+        """Resolve the as-of baseline for a quote snapshot.
+
+        Returns (baseline, reason). When as_of is omitted the wall-clock now is
+        used, preserving all historical callers. When supplied, the age of the
+        snapshot is measured against that moment instead, subject to a hard
+        pipeline guard so a stale snapshot cannot be laundered indefinitely.
+        """
+        wall = pd.Timestamp(now)
+        if pd.isna(wall) or wall.tzinfo is not None:
+            return None, '复检时刻不可验证'
+        if as_of is None:
+            baseline = wall
+        else:
+            try:
+                baseline = pd.Timestamp(as_of)
+            except (ValueError, TypeError, pd.errors.OutOfBoundsDatetime):
+                return None, '行情快照基准时刻不可验证'
+            if pd.isna(baseline) or baseline.tzinfo is not None:
+                return None, '行情快照基准时刻不可验证'
+            if baseline > wall:
+                return None, '行情快照基准时刻晚于复检时刻'
+            try:
+                limit = float(max_pipeline_seconds)
+            except (TypeError, ValueError):
+                limit = 0.0
+            if limit > 0 and (wall - baseline).total_seconds() > limit:
+                return None, f'行情快照采集至复检耗时超过护栏：{(wall - baseline).total_seconds():.0f}s>{limit:.0f}s'
+        return baseline, None
+
     @staticmethod
     def recommendation_freshness_reason(recommendations, now, max_age_seconds=120, *, require_quote_evidence=False):
-        """Validate the original quote cutoff immediately before consuming a signal."""
+        """Validate the original quote cutoff immediately before consuming a signal.
+
+        2026-12-08: if a recommendation carries `quote_as_of`, freshness is
+        measured against that snapshot baseline (with the pipeline guard), so a
+        long enrichment pipeline no longer makes every row look stale. Records
+        without the field keep the original wall-clock semantics.
+        """
         reason = DataQualityMonitor.decision_window_reason(now)
         if reason:
             return reason
         for rec in recommendations:
             if not rec.get('code'):
                 continue
+            baseline, reason = DataQualityMonitor._snapshot_baseline(
+                None, now, rec.get('quote_as_of'), rec.get('quote_pipeline_max_seconds', 0))
+            if reason:
+                return reason
             cutoff = pd.to_datetime(rec.get('quote_cutoff'), format='%Y%m%d%H%M%S', errors='coerce')
             if pd.isna(cutoff):
                 return '推荐缺少可验证的行情截止时间'
-            age = (pd.Timestamp(now) - cutoff).total_seconds()
-            if not 0 <= age <= max_age_seconds or cutoff.date() != now.date():
+            age = (baseline - cutoff).total_seconds()
+            if not 0 <= age <= max_age_seconds or cutoff.date() != baseline.date():
                 return '推荐使用的行情已经过期'
             if require_quote_evidence:
                 source = pd.to_datetime(rec.get('quote_source_time'), format='%Y%m%d%H%M%S', errors='coerce')
                 received = pd.to_datetime(rec.get('quote_received_at'), errors='coerce')
-                if (pd.isna(source) or pd.isna(received) or received.tzinfo is not None or
-                        not cutoff <= source <= received <= pd.Timestamp(now)):
+                if (pd.isna(source) or pd.isna(received) or source.tzinfo is not None or received.tzinfo is not None or
+                        not cutoff <= source <= received <= baseline):
                     return '推荐缺少有效的单股行情源时间或接收时间'
             if rec.get('universe_observed_at') is not None:
                 observed = pd.to_datetime(rec['universe_observed_at'], errors='coerce')
                 if pd.isna(observed) or observed.tzinfo is not None:
                     return '推荐股票池采集时间不可验证'
-                universe_age = (pd.Timestamp(now) - observed).total_seconds()
-                if observed.date() != now.date() or not 0 <= universe_age <= 1800:
+                universe_age = (baseline - observed).total_seconds()
+                if observed.date() != baseline.date() or not 0 <= universe_age <= 1800:
                     return '推荐使用的股票池快照已经过期'
         return None
 
@@ -233,14 +275,25 @@ class DataQualityMonitor:
         return None
 
     @staticmethod
-    def fresh_quotes(quotes_df, now, max_age_seconds=120, min_coverage=0.8):
+    def fresh_quotes(quotes_df, now, max_age_seconds=120, min_coverage=0.8, *,
+                     as_of=None, max_pipeline_seconds=0):
         """Return only timely quotes and a reason if market coverage is insufficient.
+
+        2026-12-08 方案2：`as_of` lets the delivery recheck measure freshness
+        against the snapshot capture moment instead of the wall clock, because
+        the AShareHub daily quota forbids parallelising the enrichment pipeline.
+        Default `as_of=None` keeps the original behaviour exactly. A positive
+        `max_pipeline_seconds` hard-caps how old the snapshot baseline may be.
 
         Source timestamps are Asia/Shanghai local time; future timestamps are invalid.
         The expected universe is recorded by the quote fetcher before any batch fails.
         """
         if quotes_df is None or quotes_df.empty or 'quote_time' not in quotes_df:
             return pd.DataFrame(), '行情缺少可验证的源时间'
+        baseline, reason = DataQualityMonitor._snapshot_baseline(
+            quotes_df, now, as_of, max_pipeline_seconds)
+        if reason:
+            return pd.DataFrame(), reason
         if quotes_df.attrs.get('universe_stale') is True:
             return pd.DataFrame(), '股票池缓存已过期，不能验证市场覆盖'
         universe_at = quotes_df.attrs.get('universe_observed_at')
@@ -248,20 +301,20 @@ class DataQualityMonitor:
             observed = pd.to_datetime(universe_at, errors='coerce')
             if pd.isna(observed) or observed.tzinfo is not None:
                 return pd.DataFrame(), '股票池采集时间不可验证'
-            age = (pd.Timestamp(now) - observed).total_seconds()
-            if observed.date() != pd.Timestamp(now).date() or not 0 <= age <= 1800:
+            age = (baseline - observed).total_seconds()
+            if observed.date() != baseline.date() or not 0 <= age <= 1800:
                 return pd.DataFrame(), '股票池快照已过期'
         expected = quotes_df.attrs.get('expected_codes')
         if (isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0 or
                 len(quotes_df) > expected or 'code' not in quotes_df or quotes_df['code'].duplicated().any()):
             return pd.DataFrame(), '行情股票池覆盖或代码唯一性不可验证'
         timestamps = pd.to_datetime(quotes_df['quote_time'], format='%Y%m%d%H%M%S', errors='coerce')
-        age = (pd.Timestamp(now) - timestamps).dt.total_seconds()
-        valid = age.between(0, max_age_seconds) & (timestamps.dt.date == pd.Timestamp(now).date())
+        age = (baseline - timestamps).dt.total_seconds()
+        valid = age.between(0, max_age_seconds) & (timestamps.dt.date == baseline.date())
         if 'quote_received_at' in quotes_df.columns:
             received = pd.to_datetime(quotes_df['quote_received_at'], errors='coerce')
-            valid &= (received.notna() & (timestamps <= received) & (received <= pd.Timestamp(now)) &
-                      (received.dt.date == pd.Timestamp(now).date()))
+            valid &= (received.notna() & (timestamps <= received) & (received <= baseline) &
+                      (received.dt.date == baseline.date()))
         fresh = quotes_df.loc[valid].copy()
         if len(fresh) / expected < min_coverage:
             return fresh, f'新鲜行情覆盖不足：{len(fresh)}/{expected}'

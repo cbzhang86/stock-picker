@@ -118,6 +118,14 @@ class ShortTermStrategy(BaseStrategy):
         self.ensemble_policy_enabled = bool(_ep.get('enabled', True))
         self.ensemble_conflict_action = str(_ep.get('conflict_action', 'drop') or 'drop')
         self._ensemble_dropped = []
+        # 2026-12-08 方案2：交付复检以快照采集时刻为基准。AShareHub 每日100次
+        # 限额不允许并行化详评，故用快照时刻消除处理耗时造成的假过期。
+        _qf = buy_cfg.get('quote_freshness') or {}
+        self.quote_freshness_enabled = bool(_qf.get('enabled', True))
+        try:
+            self.quote_pipeline_max_seconds = float(_qf.get('max_pipeline_seconds', 360))
+        except (TypeError, ValueError):
+            self.quote_pipeline_max_seconds = 360.0
 
     def _apply_ensemble_conflict_policy(self, recommendations: List[Dict], is_backtest: bool) -> List[Dict]:
         """2026-12-08 用户 m26890 方案1：conflict 第二意见门控（可单测）。
@@ -691,7 +699,16 @@ class ShortTermStrategy(BaseStrategy):
         if not is_backtest and recommendations:
             # Recheck at delivery: enrichment can take several minutes.
             now = beijing_now()
-            checked, stale_reason = DataQualityMonitor.fresh_quotes(quotes_df, now)
+            # 2026-12-08 方案2：以行情快照接收时刻为基准（带 pipeline 硬护栏）。
+            _qf_as_of = None
+            if self.quote_freshness_enabled and 'quote_received_at' in quotes_df.columns:
+                _recv = pd.to_datetime(quotes_df['quote_received_at'], errors='coerce')
+                _recv = _recv.dropna()
+                if not _recv.empty:
+                    _qf_as_of = _recv.max()
+            _qf_guard = self.quote_pipeline_max_seconds if self.quote_freshness_enabled else 0
+            checked, stale_reason = DataQualityMonitor.fresh_quotes(
+                quotes_df, now, as_of=_qf_as_of, max_pipeline_seconds=_qf_guard)
             stale_reason = DataQualityMonitor.decision_window_reason(now) or stale_reason
             stale_reason = stale_reason or DataQualityMonitor.universe_provenance_reason(quotes_df)
             required_date = DataEngine._required_kline_date(now.date().isoformat())
@@ -719,6 +736,10 @@ class ShortTermStrategy(BaseStrategy):
             universe_description = quotes_df.attrs.get('universe_description', '股票池范围未记录')
             for rec in recommendations:
                 rec['quote_cutoff'] = cutoff
+                # 2026-12-08 方案2：记录基准时刻供落库后的消费复检（如 tracker）复用。
+                if _qf_as_of is not None:
+                    rec['quote_as_of'] = str(_qf_as_of)
+                    rec['quote_pipeline_max_seconds'] = _qf_guard
                 rec['universe_description'] = universe_description
                 rec['universe_snapshot_id'] = quotes_df.attrs.get('universe_snapshot_id')
                 rec['universe_observed_at'] = quotes_df.attrs.get('universe_observed_at')

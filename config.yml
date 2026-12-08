@@ -146,6 +146,13 @@ short_term:
     ensemble_policy:
       enabled: true
       conflict_action: drop
+    # 2026-12-08 方案2：行情时效复检以快照采集时刻为基准（AShareHub 每日100次
+    # 限额不允许并行化详评，墙钟复检会把处理耗时误判为行情过期）。
+    # enabled: false 回落旧墙钟语义；max_pipeline_seconds 是硬护栏，快照采集
+    # 到交付复检超过该值即熔断（默认360秒），防止陈旧快照被无限放宽。
+    quote_freshness:
+      enabled: true
+      max_pipeline_seconds: 360
     exclude_st: true
     exclude_limit_up: true    # 涨停封死的股票（2026-09-05 P0-E：limit_up_amount 无数据源，
                               # 改用代理规则 pct_chg >= 板块上限×0.98 直接硬过滤）
