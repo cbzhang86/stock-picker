@@ -1,0 +1,52 @@
+# Git 行尾与二进制属性
+#
+# 背景：2026-12-08 提交前发现 9 个文件的行尾被整体从 LF 改成 CRLF
+# （core/factor_library.py、core/oos_validator.py、core/risk_filter.py、
+#  scripts/calibrate_weights.py、scripts/eod_stock_picker.py、
+#  scripts/evaluate_all.py、scripts/recalibrate_thresholds.py、
+#  scripts/run_backtest.py、CHEATSHEET.md），
+# 使 git diff 从真实的 3,045 行虚涨到 8,641 行，靠手工还原才恢复。
+# 当时仓库既没有 .gitattributes，core.autocrlf 也未设置，所以没有任何机制兜底。
+#
+# 下面用 text=auto 让 Git 自己判断文本/二进制，
+# 再对代码与文档显式锁定入库行尾为 LF，杜绝编辑器写入 CRLF 造成的全文件改写。
+
+* text=auto
+
+# 代码与文档：入库一律 LF，检出也按 LF（不随平台转换）
+*.py      text eol=lf
+*.md      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.json    text eol=lf
+*.toml    text eol=lf
+*.cfg     text eol=lf
+*.ini     text eol=lf
+*.txt     text eol=lf
+*.sql     text eol=lf
+*.sh      text eol=lf
+.gitignore       text eol=lf
+.gitattributes   text eol=lf
+
+# Windows 脚本保留 CRLF，否则 cmd/powershell 解析会出问题
+*.ps1     text eol=crlf
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+
+# 二进制：不做行尾转换，也不做文本 diff
+*.db      binary
+*.sqlite  binary
+*.sqlite3 binary
+*.pkl     binary
+*.joblib  binary
+*.parquet binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.pdf     binary
+*.xlsx    binary
+*.docx    binary
+*.zip     binary
+*.gz      binary

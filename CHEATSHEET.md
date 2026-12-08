@@ -2,7 +2,7 @@
 
 数据源优先级速查、熔断机制、编码铁律、常见陷阱。每次操作前快速过一遍。
 
-> 版本：**V4.5（2026-12-07 升级版）**。生效权重 = 9 因子（liq_dev 0.300 封顶 / reversal_20d 0.226 / vol_dev 0.158 / volatility 0.135 / momentum·technical·volume_price 各 0.045 / dragon_tiger·capital_flow 各 0.023；**hot_theme 归零**，单因子上限 0.30）。
+> 版本：**V4.5（2026-12-08 数据源加固版）**。生效权重 = 9 因子（liq_dev 0.300 封顶 / reversal_20d 0.226 / vol_dev 0.158 / volatility 0.135 / momentum·technical·volume_price 各 0.045 / dragon_tiger·capital_flow 各 0.023；**hot_theme 归零**，单因子上限 0.30）。
 > 数值见 `data/weights/v1.json`；**新增市场宽度闸门**（宽度 ≤40% 当日不建仓，按宽度分档推 1/2/3 只）
 > 与 **ATR 自适应止损**（不设止盈 / 4.0×ATR / T+5）；动态门槛 76/77/78、`min_score` 78。新系统：复盘笔记 `postmortem.py`、
 > 门槛重校 `recalibrate_thresholds.py`。完整陷阱清单（编号 1-31）见 SKILL.md。升级实证见 `docs/产品定义_20261207.md` §4.15；项目全貌见 `docs/项目介绍_20261207.md`。
@@ -12,8 +12,8 @@
 **数据源优先级（从高到低）**
 
 1. **mootdx (TCP 7709)** — K线 + 财务快照，永不封 IP，复用连接后 ~0.1s/只
-2. **腾讯财经 (HTTP)** — 实时行情 5205 只，不封 IP，~46s 全市场
-3. **同花顺 10jqka** — 强势股 + 题材归因，零鉴权 73ms
+2. **腾讯财经 (HTTP)** — 实时行情 5000+ 只，不封 IP，**~3s 全市场**（实测 3.02s / 5031 只 / 13 批 ×400）；两批连续失败后自动切**新浪批量接口**（备用源，只给价格/成交量额/买卖一，其余字段返回 None 不伪造）
+3. **同花顺 10jqka** — 强势股 + 题材归因，零鉴权 ~0.24s（注意：接口只给「已完成整日榜」，盘中拿不到当日榜）
 4. **东财 datacenter-web** — 北向资金日度净流入汇总，零鉴权
    （早期文档写作 `hexin.cn`，代码中并无该域名，已更正）
 5. **ASHareHub (免费 API Key)** — 个股北向持仓 / 个股资金流 / 技术因子 / 概念板块 / 财务指标，4 端共享 100次/天
@@ -71,7 +71,7 @@ _source_available = {
 
 熔断每 10 分钟自动恢复一次（`_recover_sources()`），网络抖动不会永久禁用源。`big_deal` 和 `north_flow` 的熔断完全独立。
 
-大单缓存只包含当日有大单交易的股票（约 685 只），不是全市场 5205 只。未命中 → 返回 None → 因子降权中性 50 分→ 权重自动分配给其他因子。不需要手动处理。
+大单缓存只包含当日有大单交易的股票（约 685 只），不是全市场 5000+ 只。未命中 → 返回 None → 因子降权中性 50 分→ 权重自动分配给其他因子。不需要手动处理。
 
 ---
 
@@ -181,7 +181,8 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 - `core/trading_calendar.py` — 集中式交易日历（本地缓存+联网刷新）
 - `scripts/pick.py` — 统一 CLI：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
 - `scripts/daily_job.py` — 统一调度（交易日按时间分流：14:45–14:56 尾盘短线选股（定时任务 14:46 起） / 15:05 后盘后备料 / 19:00 后 nightly 补当天 V5 快照；非交易日→预取 + V5 预热，且每天只跑一次，用 `data/run_state/_holiday_job_<日期>.marker` 防重）
-- `scripts/evaluate_all.py` — 回归门禁（9 项；任何代码/权重改动后必跑）
+- `scripts/evaluate_all.py` — 回归门禁（10 项；任何代码/权重改动后必跑，`--full` 附带 OOS 面板）
+- `scripts/verify_v5_isolated.py` — V5 + 全量 + 冒烟的隔离副本发布门禁（`--suite smoke` 只跑 35 项冒烟）
 - `scripts/calibrate_weights.py` — OOS 权重校准（--apply 需人工审批）
 
 **快速调试命令**
@@ -190,14 +191,14 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 # 尾盘短线选股（每交易日 14:45–14:56 决策窗口，定时任务 14:46 启动；宽度闸门 + 排名清单 + 逐只仓位 + 不设止盈/4.0×ATR/T+5）
 python scripts/daily_job.py --time-mode eod
 
-# 盘后回填与备料（15:30；补日线/估值快照/漂移样本/预热 v5，不出任何清单）
+# 盘后回填与备料（15:30；补日线/备份 predictions.db/估值快照/漂移样本/候选池 5 分钟线/预热 v5，不出任何清单）
 python scripts/daily_job.py --time-mode afterclose
 
 # 夜间预热（19:05；补当天 V5 日线快照 + 估值快照，15:30 那次永远退到上一交易日）
 python scripts/daily_job.py --time-mode nightly
 
 # 统一 CLI 入口（2026-09-07）：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
-python scripts/pick.py health          # 快速门禁（9 项）
+python scripts/pick.py health          # 快速门禁（10 项）
 python scripts/pick.py pick            # 尾盘短线选股（正式交付，交易日自动分流请用 daily_job）
 
 # 统一调度（交易日按时间自动分流：尾盘选股/盘后备料/夜间预热；非交易日→配额预取 + V5 预热，每天一次）
@@ -259,4 +260,4 @@ print(sm.get_weights('short'))
 - SQLite WAL 模式（并发读不阻塞）
 - 大单缓存（199 次调用毫秒级）
 
-全流程耗时：行情 ~46s + ASHareHub ~30s + 大单 ~25s（首次） + K 线 ~25s + 板块+龙虎榜 ~15s。总计约 4-6 分钟。**实测 171–347 秒，有跨过 14:57 发布窗口的风险**（`_short_formal_window` 只认 14:45–14:56），这是当前第一优先级工程问题。
+全流程耗时：行情 ~3s + ASHareHub ~30s + 大单 ~25s（首次） + K 线 ~25s + 板块+龙虎榜 ~8s。**实测端到端 171–347 秒**（2026-12-07 14:46:11 → 14:52:45，其中 217 秒耗在两次股票池快照采集失败上）。窗口 `_short_formal_window` 只认 14:45–14:56，所以已加 14:28 预采任务把 85–143 秒的股票池采集移出关键窗口。
