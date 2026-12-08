@@ -4,15 +4,17 @@
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Compatible with](https://img.shields.io/badge/Claude%20Code-Skill-8A2BE2)](SKILL.md)
 
-**Stock-Picker V4.4 (stable v-G) — Full-Stack Multi-Factor Quantitative Stock Selection Framework**
+**Stock-Picker V4.5 (2026-12-07 upgrade) — Full-Stack Multi-Factor Quantitative Stock Selection Framework**
 
 8 Direct Data Sources / 16 Endpoints · 30+ Factors · Short-Term + Long-Term Strategies · Real K-Line Backtest Engine · OOS-Validated Weights · Expert Ensemble Second Opinion (coverage gate) · Postmortem Prediction-Reconciliation Loop
 
 [简体中文](README.md) · [English](README.en.md)
 
-> **Current development baseline**: At least 839 unit tests; consult the latest isolated test run for results. V5 is not production accepted.
+> **Current development baseline**: At least 1059 unit tests; consult the latest isolated test run for results. V5 is not production accepted.
 >
 > **Historical status (2026-09-21)**: Code frozen (stable v-G), entering observation period. 565 unit tests + 9/0 gate all green.
+>
+> **Current status (2026-12-07)**: model and discipline upgrade landed and triple-verified — 1059 tests all green, gate 9 pass / 0 fail / 0 warn / 2 skip, two real backtest windows re-run. What changed and why: `docs/产品定义_20261207.md` §4.15. Project overview: `docs/项目介绍_20261207.md`.
 
 ---
 
@@ -118,10 +120,12 @@ export ASHAREHUB_API_KEY="ash_your_key_here"
 ### First Run
 
 ```bash
-python scripts/eod_stock_picker.py --mode short
+python scripts/daily_job.py --time-mode eod
 ```
 
-The formal short recommendation window runs from 14:45 until 14:57 Beijing time. The same command produces a reference briefing if it starts or finishes outside that window. It includes the actual quote timestamps, available market observations and any candidates already calculated. Separate reference files are saved as `data/reports/short_DATE_attempt_TIME_briefing.md`.
+This is the product's only executable deliverable: every trading day between **14:45 and 14:56** `scripts/eod_stock_picker.py --mode short` produces a **ranked list** — code, name, total score, suggested position size (up to 3 names, at most 2 per sector, auto-shrunk in weak markets), sector, and reference buy price, together with **+2% take profit / −2% stop loss / T+3 time stop**. You buy manually between 14:53 and 14:57 and then sell manually under those rules. Outside that window only a reference briefing is produced, never a formal recommendation. Artifacts live in `data/reports/short_<date>.md` and `data/reports/short_<date>_briefing.md`.
+
+`scripts/eod_stock_picker.py --mode short` still runs by hand, but it is on no schedule any more: measured end-to-end time is about 685 seconds, which crosses the close, and its output is outside the delivery contract.
 
 ### Other Commands
 
@@ -133,13 +137,13 @@ python scripts/eod_stock_picker.py --status
 python scripts/eod_stock_picker.py --mode long
 
 # Unified CLI entry: one command for all common ops
-python scripts/pick.py pick          # EOD stock picking
+python scripts/pick.py pick          # legacy EOD chain (unscheduled, manual debugging only)
 python scripts/pick.py health        # fast gate (10 checks)
 python scripts/pick.py backfill      # T+1/T+5/T+20 return backfill
 python scripts/pick.py oos           # full OOS factor diagnostics
 python scripts/pick.py calibrate     # weight calibration proposal (no auto-apply)
 
-# Daily unified scheduler (trading day → pick / non-trading day → quota prefetch)
+# Unified scheduler: on trading days it dispatches by clock (14:45–14:56 tail short-term picks / after 15:05 after-close prep), otherwise quota prefetch
 python scripts/daily_job.py
 
 # Backtest (default last 3 months)
@@ -193,18 +197,20 @@ python scripts/verify.py
 
 | Factor | Weight | Data Source | Logic | OOS IC |
 |--------|--------|-------------|-------|--------|
-| Hot Theme | **55%** | 10jqka 3-source fusion | In hot list + theme tags | Core factor; buyable hot subset T+1 +1.72% |
-| Volume-shock liq_dev | **14%** | mootdx K-line 60d | Inverted percentile of `log(amount) − 60d norm` | +0.0654 (ICIR 0.535, orthogonal to size at −0.088) |
-| Reversal reversal_20d | 10% | market-wide ranks | Inverted 20-day return percentile | +0.0506 (t=7.3) |
-| Vol-shock vol_dev | 7% | mootdx K-line 60d | Inverted percentile of `vol20 − 60d norm` | +0.0263 (ICIR 0.225) |
-| Low Volatility | 6% | mootdx K-line | Inverted 20-day volatility | low-vol anomaly, orthogonal to hot_theme |
-| Momentum/RPS | 2% | market-wide ranks | 20-day return percentile → 0-100 | −0.0346 negative, kept as noise spread |
-| Technical | 2% | mootdx K-line 6-dim | Trend 30 + Bias 20 + Volume 15 + Support 10 + MACD 15 + RSI 10 | −0.0251 negative |
-| Volume-Price | 2% | volume ratio + tail structure | 0.8~2.0 = 80pt | −0.0172 negative |
-| Dragon-Tiger | 1% | East Money datacenter | Listed + institution net buy > 0 | −0.0019 noise |
-| Capital Flow | 1% | big deal / ASHareHub / THS | Cross-sectional percentile | +0.0057 weakly positive (historical coverage only 0.19%) |
+| Volume-shock liq_dev | **30%** (capped) | mootdx K-line 60d | Inverted percentile of `log(amount) − 60d norm` | +0.0654 (ICIR 0.535, orthogonal to size at −0.088) |
+| Reversal reversal_20d | **22.6%** | market-wide ranks | Inverted 20-day return percentile | +0.0506 (t=7.3) |
+| Vol-shock vol_dev | **15.8%** | mootdx K-line 60d | Inverted percentile of `vol20 − 60d norm` | +0.0263 (ICIR 0.225) |
+| Low Volatility | **13.5%** | mootdx K-line | Inverted 20-day volatility | low-vol anomaly |
+| Momentum/RPS | 4.5% | market-wide ranks | 20-day return percentile → 0-100 | −0.0346 negative, kept as noise spread |
+| Technical | 4.5% | mootdx K-line 6-dim | Trend 30 + Bias 20 + Volume 15 + Support 10 + MACD 15 + RSI 10 | −0.0251 negative |
+| Volume-Price | 4.5% | volume ratio + tail structure | 0.8~2.0 = 80pt | −0.0172 negative |
+| Dragon-Tiger | 2.3% | East Money datacenter | Listed + institution net buy > 0 | −0.0019 noise |
+| Capital Flow | 2.3% | big deal / ASHareHub / THS | Cross-sectional percentile | +0.0057 weakly positive (historical coverage only 0.19%) |
+| **Hot Theme** | **0%** (zeroed 2026-12-07) | 10jqka 3-source fusion | Was 55% — see the note below | +0.0048 (n=87), last of all factors |
 | North-bound | 0% | — | Disclosure halted 2024-08, always neutral 50 | — |
 | size / liquidity | 0% | valuation snapshot / — | size awaits ≥60 trading days of snapshots; liquidity falsified (84% size effect) | — |
+
+> **Why hot_theme went to 0 (2026-12-07).** The 10jqka hot list is a **same-day** ranking, so at the 14:46 decision time it is a look-ahead quantity. Across 49,669 hot-list rows in the whole sample, only **272 rows over 684 days** (2.4 names/day, 0.0099% of the tradeable universe) were actually buyable; those names averaged **+10.53% on the day, 99.6% of them up**, while the universe averaged −0.144% with only 47.1% up. Lagging the list by one day produced fwd1 −0.19% — the information is consumed on the day it appears. Zeroing it also lifts the raw score scale by ~20 points, which is why `min_score` was re-based to **78** (dynamic 76/77/78). Evidence: `docs/产品定义_20261207.md` §4.14/§4.15.
 | Valuation / Event (pending) | 0% | TDX / announcements | Pipeline ready, accumulating snapshots | pending |
 | Risk | filter | risk_filter.py | Pre-filter, no weight (hard blocks score 0) | — |
 
@@ -227,9 +233,9 @@ Strong market **65** / neutral **70** / weak **75** (`config.yml` baseline 75, o
 ### Core Characteristics
 
 1. **Data** — mootdx real K-line, zero `np.random`, no look-ahead bias
-2. **Execution convention** — **open_t1 (the only valid convention)**: decision day T → next trading day's open, enforcing strict T+1; the close_t0 (same-day close buy) branch was removed on 2026-09-17
+2. **Execution convention (backtest engine)** — **open_t1 (the backtest engine's only convention)**: decision day T → next trading day's open, enforcing strict T+1; the close_t0 (same-day close buy) branch was removed on 2026-09-17. This is **not** the live convention: live buys on day T between 14:53 and 14:57 and sells under the **no take-profit / 4.0×ATR adaptive stop / T+5 time stop** rules (see `docs/产品定义_20261207.md` §4.15). The two differ by one overnight gap and their numbers must not be mixed
 3. **Cost model** — commission 0.03% + tiered slippage + stamp duty 0.05% (sell only) + transfer fee (earlier versions omitted stamp duty and transfer fee, understating round-trip cost by ~0.051%; fixed)
-4. **Trading Rules** — take-profit +2%, stop-loss -2% (read from `config.yml sell`), T+3 time stop
+4. **Trading Rules** — **no take-profit** (`take_profit: 0` → exit target treated as `+inf`), stop-loss **4.0×ATR14** adaptive (`stop_mode: atr`, no longer clamped against `stop_loss`), **T+5** time stop. All read from `config.yml sell` and rendered into the briefing at run time.
 5. **Position Simulation** — by `allocation_pct`, daily T+1 buy open / sell close
 6. **Benchmarks** — CSI 300 + CSI 1000 multi-benchmark comparison
 
@@ -239,7 +245,7 @@ Total trades / win rate / avg T+1 & T+5 return / largest single P&L / max drawdo
 
 ### Historical Reference (2026-04-01 ~ 2026-06-27, min_score=60 legacy config)
 
-> ⚠️ Caveat: the numbers below were produced under the old `min_score=60` + legacy weights. Today's setup is a dynamic threshold (65/70/75) with Plan G weights, so **a rerun of the same window looks entirely different** — the historical high returns are not reproducible. This is deliberate de-watering (momentum downweight + limit-up proxy filter + hot_theme neutralized in backtest), not code regression. Always quote results with their min_score and weight version.
+> ⚠️ Caveat: the numbers below were produced under the old `min_score=60` + legacy weights. Today's setup is a dynamic threshold (76/77/78), 9 factors with hot_theme zeroed and a 0.30 per-factor cap, plus a market-breadth gate, so **a rerun of the same window looks entirely different** — the historical high returns are not reproducible. This is deliberate de-watering (momentum downweight + limit-up proxy filter + hot_theme neutralized in backtest), not code regression. Always quote results with their min_score and weight version.
 
 | Metric | Value |
 |--------|-------|
@@ -408,7 +414,8 @@ All three are locked by **guard tests**: forget any one when adding a factor and
 
 | Time | Task | What it does |
 |------|------|--------------|
-| Trading days 14:45 | EOD stock picking | Select + push briefing (push channel belongs to the host environment; the script does not embed it) |
+| Trading days 14:46–14:56 | **Tail short-term picks (the only actionable list)** | `python scripts/daily_job.py --time-mode eod` (`auto` takes this path on trading days): `eod_stock_picker.py --mode short` screens the whole market, scores it multi-factor, passes the **market-breadth gate** (breadth ≤ 40% ⇒ no positions at all today), then emits a ranked list whose size is tiered by breadth (≥65% ⇒ 3 names / 55–65% ⇒ 2 / otherwise 1) with per-name suggested size, sector, reference buy price and the **no take-profit / 4.0×ATR stop / T+5** rules, written to `data/reports/short_<date>_briefing.md`. **Outside the window only a reference briefing is produced — no formal recommendation.** Convention: `docs/产品定义_20261207.md` |
+| Trading days 15:30 | Post-close backfill (no buy instruction) | `python scripts/daily_job.py --time-mode afterclose`: full-market daily bars → settle the tail ledger at the T+1 open → v5 daily snapshot (60 bars). **Preparatory only, it emits no list.** |
 | Daily 3:15 | T+1 backfill | Dedicated `backfill_pending.py`; overnight data is complete and independent of the strategy |
 | Trading days 19:35 | Postmortem notes | `postmortem.py` add/backfill; Friday also emits the weekly hit rate |
 | Friday 16:00 | Weekly backtest | `stock-picker-weekly-backtest` |
@@ -421,7 +428,7 @@ All three are locked by **guard tests**: forget any one when adding a factor and
 
 Code: **frozen**. All known issues fixed (6 P1/P2 + 3 P2), no pending changes. Observation only, no development:
 
-1. **Watch the briefing** — from the next trading day's 14:45 run the new weights and factor semantics go live for the first time; confirm the push works and the picks are sensible
+1. **Watch the briefing** — from the next trading day's **14:46** run the new weights, the market-breadth gate and the new exit discipline go live for the first time (decision window 14:45–14:56); confirm the push works and the picks are sensible. On days with breadth below 40% the correct output is an explicit "no positions today"
 2. **Accumulate data** — postmortem hit rate (first weekly report) + `run_context` threshold distribution; after 15 trading days run `recalibrate_thresholds.py --from-run-context`
 3. **Two quantified effects** (features, not bugs) — weak-market days "with a recommendation" rise by ~5 percentage points; hot-stock entries cluster on names already up 5-9% but not yet limit-up
 

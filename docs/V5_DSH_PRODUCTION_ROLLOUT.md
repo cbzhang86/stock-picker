@@ -37,7 +37,7 @@ V5 是在同一仓库、同一路径上的增量升级。当前运行分支为 `
 | 短线选股 | `eod_stock_picker.py --mode short` 可被直接调用 | 仍复用原策略，但正式落库只能经过生产事务入口 | 避免直接调用产生半成品或重复正式记录 |
 | 报告 | 同日报告可能被旧任务误复用 | 本次报告、简报、路径和 SHA-256 与运行回执绑定；不同尝试不覆盖 | DSH 能确认拿到的是“本次”结果 |
 | 预测库 | `data/db/predictions.db` | 保留原库和历史行，新增 V5 来源、事务和文件审计表 | 历史不覆盖，正式推荐可追溯 |
-| 行情证据 | 日线缓存和即时行情口径混杂，尾盘才逐股补抓历史行情 | `intraday_quotes_v5.db` 保存同运行全市场快照；`v5_kline_cache.db` 保存 BaoStock 未复权日线、人民币成交额、采集时点和单位，策略在尾盘只读缓存 | 能复核当时系统真正看到了什么，避免尾盘外部接口风暴 |
+| 行情证据 | 日线缓存和即时行情口径混杂，尾盘才逐股补抓历史行情 | `intraday_quotes_v5.db` 保存同运行全市场快照；`v5_kline_factor_cache.db` 保存 BaoStock 未复权日线、除权参考价、人民币成交额、采集时点和单位，策略在尾盘只读缓存 | 能复核当时系统真正看到了什么，避免尾盘外部接口风暴及除权跳变污染因子 |
 | 股票池 | 当前名单隐式参与历史和生产 | `universe_v5.db` 保存来源、完成时间和快照编号 | 防止名单过期或运行内发生漂移 |
 | 交易日历 | `trade_calendar.json` 会被旧逻辑联网改写 | 用户文件只读；运行时使用 `data/run_state/v5_trade_calendar.json` | 不覆盖用户修改；过期和跨年状态可见 |
 | 模型研究 | 旧 T+1 代理和多套指标混用 | 独立前向面板、影子趋势／反转模型、统一账本、冻结证据包 | 报价代理、模拟成交和真实交易不再混称 |
@@ -72,7 +72,7 @@ Get-Content 'data\run_state\v5_scheduler_daemon.json'
 
 # 日线预热状态及缓存；coverage.sufficient=true 才表示达到 80% 门槛
 Get-Content 'data\run_state\v5_kline_prewarm.json' -ErrorAction SilentlyContinue
-Get-Item 'data\cache\v5_kline_cache.db'
+Get-Item 'data\cache\v5_kline_factor_cache.db'
 
 # 查看当日生产日志和最新回执
 Get-Content 'data\logs\v5_scheduler_daemon.log' -Tail 80
@@ -106,7 +106,7 @@ python scripts/audit_v5_production_acceptance.py `
 当天需要检查的成功条件：
 
 - 14:25 左右出现成功股票池快照，或正式运行自行取得新鲜快照；
-- `v5_kline_cache.db` 的 `required_date` 覆盖最近完整交易日，`source=baostock`、`volume_unit=shares`、`amount_unit=CNY`，成交额合格覆盖不低于 80%；
+- `v5_kline_factor_cache.db` 的 `required_date` 覆盖最近完整交易日，`source=baostock`、`volume_unit=shares`、`amount_unit=CNY`、`return_reference=provider_preclose`，成交额及除权参考价合格覆盖不低于 80%；
 - 14:50 后只有一个 `briefing_ready` 成功回执；
 - `host_status=formal` 才是带代码的尾盘候选，`reference` 只表示参考简报；
 - 回执中的简报文件存在且 SHA-256 一致；
@@ -276,3 +276,9 @@ python scripts\audit_v5_pit_coverage.py `
 ```
 
 `forward_selection_ready` 只表示审计时点存在同日、同源、同采集时点且未过期的股票池与状态快照，并且由原始状态重算的可选代码集合完全一致。`historical_research_ready` 还要求独立只读交易日历给出的全部预期交易日均有有效成对快照，且不少于 60 日。统一生产验收会展示 `pit_universe_coverage`，但历史 PIT 成熟度暂不替代当次盘中快照门禁，也不会单独开启 `production_ready`。
+
+## 11. 除权除息参考价与因子连续序列
+
+原 `v5_kline_cache.db` 虽保存未复权执行价格和真实成交额，但丢弃了 BaoStock 响应中的 `preclose`。除权除息日的原始收盘价不能直接与前一日原始收盘价计算策略收益，否则会把公司行为机械价差误当成趋势或反转。新版本改用独立 `v5_kline_factor_cache.db`：原始 OHLC 继续用于执行和展示，日收益用当日 `close / preclose - 1`，再累乘为仅供 MACD、均线、20 日动量及相关性使用的 `factor_close`。
+
+正式因子链要求最近窗口的 `preclose` 全部来自供应商并大于零；旧缓存、缺字段或用前一行收盘价代替时，数据质量门禁失败并允许生成参考简报。守护进程发现旧格式基础缓存时会自动重新拉取最多 35 个真实完整交易日，而不是推算缺失参考价。新缓存是独立文件，不覆盖旧缓存；回滚代码即可重新读取旧文件，新文件保留供审计。

@@ -2,10 +2,10 @@
 
 数据源优先级速查、熔断机制、编码铁律、常见陷阱。每次操作前快速过一遍。
 
-> 版本：V4.4（稳定版 v-G，2026-09-19 代码冻结，观察期）。生效权重 = 方案G
-> （`data/weights/v1.json`：hot_theme 0.55 主导 + liq_dev 0.14 / reversal_20d 0.10 /
-> vol_dev 0.07 / volatility 0.06 + 噪声腿 0.08）。新系统：复盘笔记 `postmortem.py`、
-> 门槛重校 `recalibrate_thresholds.py`。完整陷阱清单（编号 1-31）见 SKILL.md。
+> 版本：**V4.5（2026-12-07 升级版）**。生效权重 = 9 因子（liq_dev 0.300 封顶 / reversal_20d 0.226 / vol_dev 0.158 / volatility 0.135 / momentum·technical·volume_price 各 0.045 / dragon_tiger·capital_flow 各 0.023；**hot_theme 归零**，单因子上限 0.30）。
+> 数值见 `data/weights/v1.json`；**新增市场宽度闸门**（宽度 ≤40% 当日不建仓，按宽度分档推 1/2/3 只）
+> 与 **ATR 自适应止损**（不设止盈 / 4.0×ATR / T+5）；动态门槛 76/77/78、`min_score` 78。新系统：复盘笔记 `postmortem.py`、
+> 门槛重校 `recalibrate_thresholds.py`。完整陷阱清单（编号 1-31）见 SKILL.md。升级实证见 `docs/产品定义_20261207.md` §4.15；项目全貌见 `docs/项目介绍_20261207.md`。
 
 ---
 
@@ -139,7 +139,7 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 
 ---
 
-**V4.4 速查（2026-09-18 ~ 09-19 新架构）**
+**V4.4 沿革速查（2026-09-18 ~ 09-19，除权重外仍有效）**
 
 - `scripts/postmortem.py` — 复盘笔记（预测-对账闭环）：LLM 只填 thesis/missed_risk/key_factors/prediction；程序回填 realized_outcome/verdict；周命中率 ≤50% 熔断（退出码 1）；笔记库 `data/cache/postmortem_notes.db`
 - `scripts/recalibrate_thresholds.py` — 门槛重校双模式（`--from-run-context` 实测 / `--oos-proxy` OOS 代理），样本不足返回码 1 不产伪结论
@@ -152,7 +152,17 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 - 守卫测试 `tests/test_audit_fixes_20260919.py`（16 例）：让渡白名单 / 数据源依赖表 / 退出码三守卫
 - **回测口径**：open_t1 唯一有效（次日开盘买）；close_t0 已于 2026-09-17 移除
 
-**V4.4 陷阱补充（23-31，完整版见 SKILL.md）**
+**V4.5 速查（2026-12-07 升级，当前生效）**
+
+- `core/market_gate.py` — 市场宽度闸门。`breadth_series()` 从 `kline_cache` 算「收盘站上 MA20 的股票占比」；`MarketGate.evaluate()` 返回 `{open, breadth, top_n, n_valid, date, reason}`。`breadth_min 0.40`、`top_n_tiers [[0.65,3],[0.55,2]]`、`fallback_top_n 1`。**实盘 14:46 跑时当日 K 线未回填 → 实际用上一交易日宽度**（`_lookup` 取 `<= as_of_date` 的最后一行）；宽度算不出来一律放行
+- `config.yml` 闸门配置在 **`short_term.buy.market_gate`**（不是 `short_term` 下、不是顶层）
+- `strategies/short_term.py:302-330` 闸门求值（回测首次 `preload()` 约 25s，异常放行，关闸时影子模式落库不下发）；`:344-356` 按宽度分档只数 `effective_top_n = min(effective_top_n, max(1, gate_n))`
+- 卖出纪律：`take_profit: 0`（不设止盈，退出目标用 `+inf`）、`stop_mode: atr` + `atr_mult: 4.0`（止损距离 = 4×ATR14，**不再与 `stop_loss` 取 min**）、`time_stop_days: 5`
+- 卖出纪律有三处渲染 + 两处模拟，改一处必须全改：`core/scoring_model.py:452-467`、`:650-663`；`reports/market_briefing.py:116 _sell_rule_text()`；`core/backtest_engine.py:675-683`（`_simulate_exit_path`）与 `:1393-1401`（组合模拟内联，两套实现未合并）
+- 门槛：`min_score: 78` + `dynamic_min_score {强市 76, 中性市 77, 弱市 78, 极差市 78}`。**改门槛须五处同步**（`strategies/short_term.py:41`、`config.yml`、`scripts/recalibrate_thresholds.py:43`、`README.md`、`SKILL.md`）
+- 权重三层必须一致且 Σ=1.0：`core/scoring_model.py` DEFAULT_WEIGHTS、`data/weights/v1.json`、`config.yml short_term.weights`
+
+**V4.4/V4.5 陷阱补充（23-31，完整版见 SKILL.md）**
 
 23. **IC 不是权重的判据** — 等权 4 腿 IC 最高（0.0743）却几乎不赚钱；权重以 Top-N 尾部收益为准
 24. **liquidity ≠ liq_dev** — 原始 liquidity 84% 是小市值效应（相关 0.838）已证伪保持 0；起用正交的 liq_dev（相关 −0.088）
@@ -170,21 +180,27 @@ ScoringModel 不写入 v1.json——权重改动唯一入口 `calibrate_weights.
 - `core/oos_validator.py` — walk-forward OOS IC（三口径取悲观值 + daily_ics）
 - `core/trading_calendar.py` — 集中式交易日历（本地缓存+联网刷新）
 - `scripts/pick.py` — 统一 CLI：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
-- `scripts/daily_job.py` — 每日统一调度（交易日→选股 / 非交易日→预取）
+- `scripts/daily_job.py` — 统一调度（交易日按时间分流：14:45–14:56 尾盘短线选股（定时任务 14:46 起） / 15:05 后盘后备料 / 19:00 后 nightly 补当天 V5 快照；非交易日→预取 + V5 预热，且每天只跑一次，用 `data/run_state/_holiday_job_<日期>.marker` 防重）
 - `scripts/evaluate_all.py` — 回归门禁（9 项；任何代码/权重改动后必跑）
 - `scripts/calibrate_weights.py` — OOS 权重校准（--apply 需人工审批）
 
 **快速调试命令**
 
 ```bash
-# 完整策略（2026-09-06 性能优化后端到端 ~113s）
-python scripts/eod_stock_picker.py --mode short
+# 尾盘短线选股（每交易日 14:45–14:56 决策窗口，定时任务 14:46 启动；宽度闸门 + 排名清单 + 逐只仓位 + 不设止盈/4.0×ATR/T+5）
+python scripts/daily_job.py --time-mode eod
+
+# 盘后回填与备料（15:30；补日线/估值快照/漂移样本/预热 v5，不出任何清单）
+python scripts/daily_job.py --time-mode afterclose
+
+# 夜间预热（19:05；补当天 V5 日线快照 + 估值快照，15:30 那次永远退到上一交易日）
+python scripts/daily_job.py --time-mode nightly
 
 # 统一 CLI 入口（2026-09-07）：pick/backfill/health/oos/backtest/prefetch/calibrate/slippage
-python scripts/pick.py health          # 快速门禁（10 项）
-python scripts/pick.py pick            # 尾盘选股
+python scripts/pick.py health          # 快速门禁（9 项）
+python scripts/pick.py pick            # 尾盘短线选股（正式交付，交易日自动分流请用 daily_job）
 
-# 每日统一调度（交易日→选股，非交易日→配额预取，内置交易日历分流）
+# 统一调度（交易日按时间自动分流：尾盘选股/盘后备料/夜间预热；非交易日→配额预取 + V5 预热，每天一次）
 python scripts/daily_job.py
 
 # 回归门禁（任何代码/权重改动后必跑）
@@ -243,4 +259,4 @@ print(sm.get_weights('short'))
 - SQLite WAL 模式（并发读不阻塞）
 - 大单缓存（199 次调用毫秒级）
 
-全流程耗时：行情 ~46s + ASHareHub ~30s + 大单 ~25s（首次） + K 线 ~25s + 板块+龙虎榜 ~15s。总计约 4-5 分钟，可在 14:50-15:00 窗口内完成。
+全流程耗时：行情 ~46s + ASHareHub ~30s + 大单 ~25s（首次） + K 线 ~25s + 板块+龙虎榜 ~15s。总计约 4-6 分钟。**实测 171–347 秒，有跨过 14:57 发布窗口的风险**（`_short_formal_window` 只认 14:45–14:56），这是当前第一优先级工程问题。
