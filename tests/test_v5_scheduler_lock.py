@@ -95,10 +95,12 @@ class SchedulerLockTests(unittest.TestCase):
                  patch.object(daily_job, '_beijing_now', return_value=datetime(2026, 11, 10, hour, minute)), \
                  patch('core.trading_calendar.is_trading_day_readonly', return_value=True), \
                  patch.object(daily_job, '_precheck_quota'), \
+                 patch.object(daily_job, '_ensure_universe_snapshot', return_value=True), \
                  patch.object(daily_job, '_run', return_value=0) as run:
                 # A child exit code of zero alone is insufficient for delivery.
                 self.assertEqual(daily_job._run_eod(), 1)
-                run.assert_called_once_with('eod_stock_picker.py', ['--mode', 'short'], output_sink=ANY)
+                run.assert_called_once_with('eod_stock_picker.py', ['--mode', 'short'],
+                                            output_sink=ANY, extra_env=ANY)
 
     def test_trading_day_auto_does_not_run_maintenance(self):
         from scripts import daily_job
@@ -110,6 +112,7 @@ class SchedulerLockTests(unittest.TestCase):
              patch.object(daily_job, '_run_eod', return_value=0) as eod, \
              patch.object(daily_job, '_run') as run:
             self.assertEqual(daily_job.main(), 0)
+            # 交易日的自动调度走短线链路（正式推荐、predictions 落库、drift 采样都在 eod 里）。
             eod.assert_called_once()
             run.assert_not_called()
 
