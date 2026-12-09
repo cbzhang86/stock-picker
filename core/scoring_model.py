@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from core.factor_library import FactorLibrary, _is_finite_number
+from core import exit_rules
 
 logger = logging.getLogger(__name__)
 
@@ -529,8 +530,10 @@ class ScoringModel:
                 stop_price = round(price * (1 - sl), 2)
             target_price = round(price * (1 + tp), 2) if tp > 0 else 0.0
         else:
-            target_price = round(price * 1.15, 2)   # 长线 +15%
-            stop_price = round(price * 0.92, 2)     # 长线 -8%
+            # 升级②：长线退出参数取自唯一来源 core.exit_rules（等价重构，数值不变）
+            _lt_tp, _lt_sl, _, _ = exit_rules.normalize()
+            target_price = round(price * (1.0 + _lt_tp), 2)
+            stop_price = round(price * (1.0 + _lt_sl), 2)
 
         # 生成选股理由（一句话+数据）
         reasoning = self._generate_reasoning(stock_data, breakdown, mode)
@@ -744,9 +747,8 @@ class ScoringModel:
                 reasoning += (f"短线交易价值。不设固定止盈（让盈利跑），"
                              f"{_stop_txt}，T+{_hold} 时间止损。")
         else:
-            # 长线止盈止损：config.yml 未提供 long_term.sell 段，沿用既有约定值
-            reasoning += (f"中长期配置价值。"
-                         f"目标{price*1.15:.2f}（+15%），止损{price*0.92:.2f}（-8%）。")
+            # 升级②：与 score_stock 共用 core.exit_rules，文案逐字保持历史输出
+            reasoning += exit_rules.describe(price)
 
         return reasoning
 

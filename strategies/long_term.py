@@ -23,6 +23,7 @@ from core.data_engine import DataEngine
 from core.scoring_model import ScoringModel
 from core.risk_filter import RiskFilter
 from core.portfolio_optimizer import PortfolioOptimizer
+from core import exit_rules
 
 logger = logging.getLogger(__name__)
 
@@ -219,10 +220,12 @@ class LongTermStrategy(BaseStrategy):
     # 2026-12-08 全仓走查：本函数当前无生产调用点（用户 m26365 决定保留并标注，勿删）。
     def get_hold_advice(self, stock_code: str) -> Dict:
         """查询某只股票的持股建议"""
+        # 升级②：持有期与建议文案取自唯一来源 core.exit_rules（数值/文案不变）
+        hold_months, advice = exit_rules.hold_advice(self.min_months, self.max_months)
         return {
             'code': stock_code,
-            'suggested_hold_months': f"{self.min_months}-{self.max_months}个月",
-            'advice': "建议按月跟踪北向资金变化和季报业绩"
+            'suggested_hold_months': hold_months,
+            'advice': advice
         }
 
     def get_required_fields(self) -> list:
@@ -238,5 +241,6 @@ class LongTermStrategy(BaseStrategy):
             weights_str = '+'.join(parts) if parts else '未配置'
         except Exception:
             weights_str = '动态读取失败'
-        return (f"长线持股策略: 月度选股，持有{self.min_months}-{self.max_months}个月。"
+        hold_range = exit_rules.hold_range(self.min_months, self.max_months)
+        return (f"长线持股策略: 月度选股，持有{hold_range}个月。"
                 f"权重: {weights_str}")

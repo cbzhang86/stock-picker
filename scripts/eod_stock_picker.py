@@ -42,6 +42,8 @@ from strategies.short_term import ShortTermStrategy
 from strategies.long_term import LongTermStrategy
 from reports.daily_report import DailyReportGenerator
 from reports.market_briefing import generate_market_briefing
+from reports.decision_onepager import build_decision_onepager, load_run_context
+from reports.alerts import evaluate_alerts
 from reports.short_reference import short_reference_briefing
 from reports.short_delivery import CHILD_RESULT_PREFIX
 from feedback.tracker import PredictionTracker
@@ -784,6 +786,41 @@ def main():
                     f"{_icon} 绩效漂移: {_dv} — {drift_result.get('note', '')[:160]}\n")
         except Exception as e:
             logger.warning(f"简报追加漂移状态失败(忽略): {e}")
+
+        # 2.7 决策一页纸 + 告警分级（2026-12-09 易用性 #2/#3）：只读策略已写出的
+        #     run_context，不重跑策略、不联网；告警只把 WARN/CRIT 追加紧凑小节，
+        #     INFO 仅进伴随 JSON，降级警示全文仍由简报首屏负责，这里不重复。
+        _run_id = beijing_now().strftime('%Y%m%d')
+        _reports_dir = os.path.join(PROJECT_ROOT, 'data', 'reports')
+        _onepager_payload, _alerts = {}, []
+        try:
+            _onepager_text, _onepager_payload = build_decision_onepager(
+                date_str=_run_id, reports_dir=_reports_dir)
+            briefing_text = briefing_text.rstrip('\n') + '\n\n' + _onepager_text + '\n'
+            _ctx = load_run_context(_run_id, _reports_dir)
+            _alerts = evaluate_alerts(_ctx, _runtime_src)
+            _actionable = [a for a in _alerts if a.get('level') in ('WARN', 'CRIT')]
+            if _actionable:
+                _lines = ['🚨 运行告警', '─' * 40]
+                for _a in _actionable[:8]:
+                    _lines.append(f"[{_a.get('level')}] {_a.get('code')}: {_a.get('message')}")
+                if len(_actionable) > 8:
+                    _lines.append(f'…另有 {len(_actionable) - 8} 条，详见伴随 JSON')
+                briefing_text = briefing_text.rstrip('\n') + '\n\n' + '\n'.join(_lines) + '\n'
+        except Exception as e:
+            logger.warning(f"决策一页纸/告警生成失败(忽略): {e}")
+
+        # 伴随文件：payload + alerts 原子写（临时文件 + os.replace），失败只 warning。
+        try:
+            _sidecar = os.path.join(_reports_dir, f'decision_onepager_{_run_id}.json')
+            os.makedirs(_reports_dir, exist_ok=True)
+            _tmp = f'{_sidecar}.tmp.{os.getpid()}'
+            with open(_tmp, 'w', encoding='utf-8') as _f:
+                json.dump({'payload': _onepager_payload, 'alerts': _alerts}, _f,
+                          ensure_ascii=False, indent=2, default=str, allow_nan=False)
+            os.replace(_tmp, _sidecar)
+        except Exception as e:
+            logger.warning(f"决策一页纸伴随文件写入失败(忽略): {e}")
 
     # 报告生成可能再次耗时；只有在最终输出时仍处于有效窗口才展示代码。
     # 日志和历史报告属于审计证据：重复运行不能覆盖当日结果。

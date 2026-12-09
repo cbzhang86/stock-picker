@@ -236,6 +236,10 @@ long_term:
     valuation: 0.20           # 估值水位（PB+PS+股息率，分位指标，不含 PE）
     institutional: 0.15       # 机构动向（龙虎榜机构+大股东增减持）
 
+  # ---- 保留兼容键（无 Python 生产读取方）----
+  # hold_period/min_months/max_months 在 strategies/long_term.py:49-51 仅被读取后存入
+  # 局部属性，生产选股/简报/回测流程未使用这些属性决定任何行为；保留仅兼容外部宿主，
+  # 不要误当作生产开关（2026-12-09 全仓走查）。
   hold_period:
     min_months: 3
     max_months: 6
@@ -247,7 +251,11 @@ long_term:
 
 # ---- 模型迭代 ----
 model:
-  # 2026-12-08 全仓走查：version_dir/min_records_for_optimize 均无 Python 读取方；生产权重目录由 core/scoring_model.py:127 写死 data/weights，优化阈值由 feedback/optimizer.py:126 硬编码 60 且生产未实例化 WeightsOptimizer。两键保留仅为兼容配置展示，非生产逻辑。
+  # ---- 保留兼容键（无 Python 生产读取方）----
+  # 2026-12-08 全仓走查：version_dir/min_records_for_optimize 均无 Python 读取方；
+  # 生产权重目录由 core/scoring_model.py:127 写死 data/weights，优化阈值由
+  # feedback/optimizer.py:126 硬编码 60 且生产未实例化 WeightsOptimizer。
+  # 两键保留仅为兼容配置展示，非生产逻辑，不要误用为生产开关。
   version_dir: data/weights
   min_records_for_optimize: 60   # 至少积累60条推荐记录才触发优化
 
@@ -281,7 +289,10 @@ backtest:
 
 # ---- 推送 ----
 notifications:
-  # 2026-12-08 全仓走查：console 无 Python 读取方；实际推送由外部宿主代管（scripts/daily_job.py:43-45），保留仅为外部宿主兼容。
+  # ---- 保留兼容键（无 Python 生产读取方）----
+  # 2026-12-08 全仓走查：console 无 Python 读取方；实际推送由外部宿主代管
+  # （scripts/daily_job.py:43-45 明确说明宿主负责），保留仅为外部宿主兼容，
+  # 不要误用为生产开关。
   console: true                  # 控制台输出
 
 # ---- 维护任务 ----

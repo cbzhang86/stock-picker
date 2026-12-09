@@ -3,6 +3,8 @@ __pycache__/
 
 # 运行时数据库 / 缓存（自动生成）
 data/cache/*.db
+data/cache/*.db-shm
+data/cache/*.db-wal
 data/db/*.db
 data/*.db
 
