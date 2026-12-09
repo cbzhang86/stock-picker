@@ -2,7 +2,6 @@
 核心评分模型 — 多因子加权评分系统
 
 设计参考：
-  - claude-for-financial-services-cn china-deal-screening 七维评分模型
   - TradingAgents-CN-lite schemas.py 5档评级枚举
   - 原提示词中的因子权重分配
 
